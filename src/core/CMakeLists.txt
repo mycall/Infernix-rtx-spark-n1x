@@ -1,5 +1,6 @@
 add_library(infernix_core STATIC
-  read_only_file_posix.cpp
+  $<$<PLATFORM_ID:Windows>:read_only_file_win32.cpp>
+  $<$<NOT:$<PLATFORM_ID:Windows>>:read_only_file_posix.cpp>
   arena.cu
   block_copy.cu
   copy_batch.cpp
