@@ -17,6 +17,8 @@ Resolve any conflicting upstream changes on the branch and test before publishin
 
 ## Preserved experiments
 
+- [Uncached 25K to 200K prefill with 4,096- and 8,192-token chunks](20261124-long-prefill.md)
+
 - [Explore worker effort, tool-prefix caching and mixed-load prefill sizes](20261123-worker-tuning.md)
 
 - [Two-worker admission, context retention and preemption on N1X](20261123-admission-experiments.md)

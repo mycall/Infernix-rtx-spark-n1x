@@ -11,7 +11,8 @@ param(
     [ValidateRange(1, 8)][int]$MaxConcurrency = 8,
     [ValidateRange(1, 262144)][int]$MaxContext = 262144,
     [ValidateRange(1, 262144)][int]$DefaultMaxTokens = $MaxContext,
-    [switch]$PrintOnly
+    [switch]$PrintOnly,
+    [ValidateScript({ $_ -gt 0 -and $_ % 128 -eq 0 })][int]$PrefillChunk = 4096
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,7 +43,7 @@ $arguments = @(
     '--draft-tokens', '3', '--draft-tree-nodes', '0', '--no-cuda-graph',
     '--kv-dtype', 'int8', '--max-context', [string]$MaxContext, '--kv-capacity', [string]$MaxContext,
     '--fast-path', 'preemption', '--host-context-mib', '4096',
-    '--max-concurrency', [string]$MaxConcurrency, '--prefill-chunk', '4096', '--pending-timeout-ms', '300000',
+    '--max-concurrency', [string]$MaxConcurrency, '--prefill-chunk', [string]$PrefillChunk, '--pending-timeout-ms', '300000',
     '--default-max-tokens', [string]$DefaultMaxTokens, '--host', '0.0.0.0', '--port', '8002'
 )
 if ($PrintOnly) { $arguments | ConvertTo-Json; return }
