@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM nvidia/cuda:13.4.2-devel-ubuntu26.04 AS build
+FROM nvidia/cuda:13.5.0-devel-ubuntu26.04 AS build
 
 # Compile target kernel architecture. Matches the host GB10 (sm_121a) by
 # default; docker-compose can override it. Must be one of 120a|121a.
@@ -32,7 +32,7 @@ RUN cmake -S . -B /build -G Ninja \
         -DINFERNIX_BUILD_BENCHMARKS=ON \
     && cmake --build /build --parallel --target infernix infernix-serve infernix_bench
 
-FROM nvidia/cuda:13.4.2-runtime-ubuntu26.04
+FROM nvidia/cuda:13.5.0-runtime-ubuntu26.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \

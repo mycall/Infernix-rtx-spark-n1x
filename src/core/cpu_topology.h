@@ -14,6 +14,7 @@
 // only remove parallelism.
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace infernix {
@@ -60,7 +61,12 @@ private:
 
 namespace core {
 
-// The performance-tier logical CPUs, sorted highest-capacity first; empty when the host is
+namespace detail {
+// Classify a sorted list of allowed CPU IDs against one mounted Linux CPU sysfs tree.
+std::vector<int> performance_cpus_from_sysfs(const std::string& root, const std::vector<int>& cpus);
+}
+
+// The allowed performance-tier logical CPUs, sorted by CPU ID; empty when the host is
 // symmetric (all cores one tier) or the topology is unavailable. A homogeneous host therefore
 // returns {} and the caller must not pin.
 [[nodiscard]] std::vector<int> performance_cpus();

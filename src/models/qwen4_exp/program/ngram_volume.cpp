@@ -76,6 +76,7 @@ constexpr KnownNvfp4Volume kKnownNvfp4Volumes[] = {
 } // namespace
 
 struct NgramVolume::ReaderPool {
+    std::array<std::vector<std::uint64_t>, kReadThreads> worker_misses;
     std::mutex mutex;
     std::vector<std::unique_ptr<std::condition_variable>> worker_cv;
     std::condition_variable done_cv;
@@ -374,12 +375,13 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
     }
     misses_.clear();
     if (parallel_gather_ && rows.size() >= kParallelGatherRows) {
-        std::array<std::vector<std::uint64_t>, kReadThreads> local_misses;
+        auto& local_misses = pool_->worker_misses;
         std::array<std::uint64_t, kReadThreads> local_hits{};
         pool_->run(kReadThreads, [&](std::size_t t, std::size_t n_threads) {
             const std::size_t lo = rows.size() * t / n_threads;
             const std::size_t hi = rows.size() * (t + 1) / n_threads;
             auto& my_misses      = local_misses[t];
+            my_misses.clear();
             std::uint64_t hits   = 0;
             for (std::size_t i = lo; i < hi; ++i) {
                 if (i + kPrefetchDist < hi && rows[i + kPrefetchDist] < table_.rows) {
@@ -528,12 +530,13 @@ void NgramVolume::resolve_slots(std::span<const std::uint32_t> rows, std::span<s
 
     misses_.clear();
     if (parallel_gather_ && rows.size() >= kParallelGatherRows) {
-        std::array<std::vector<std::uint64_t>, kReadThreads> local_misses;
+        auto& local_misses = pool_->worker_misses;
         std::array<std::uint64_t, kReadThreads> local_hits{};
         pool_->run(kReadThreads, [&](std::size_t t, std::size_t n_threads) {
             const std::size_t lo = rows.size() * t / n_threads;
             const std::size_t hi = rows.size() * (t + 1) / n_threads;
             auto& my_misses      = local_misses[t];
+            my_misses.clear();
             std::uint64_t hits   = 0;
             for (std::size_t i = lo; i < hi; ++i) {
                 if (i + kPrefetchDist < hi && rows[i + kPrefetchDist] < table_.rows) {

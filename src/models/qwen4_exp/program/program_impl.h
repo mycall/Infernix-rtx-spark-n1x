@@ -7075,7 +7075,8 @@ private:
         double tokens             = static_cast<double>(batch);
         const bool fixed_override = frozen_round_cost() || kHasMultiRowWidthCostOverride || options_.device_experts;
         const double tile_cost    = std::min(kMultiRowWidthCost, 0.10);
-        const auto [dense_equiv, step_cost] = learned_round_costs();
+        const auto [dense_equiv, step_cost] =
+            fixed_override ? std::pair{prior_dense_equiv(), prior_mtp_step_cost()} : learned_round_costs();
         const std::int32_t experts = dim(c_.moe.experts), top_k = dim(c_.moe.top_k);
         std::array<double, kMaximumConcurrency> reach{};
         for (std::int32_t b = 0; b < batch; ++b) { reach[b] = 1.0; }

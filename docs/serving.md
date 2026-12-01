@@ -66,14 +66,13 @@ wslc build -f Dockerfile.n1x -t infernix:n1x .
 Invoke-RestMethod http://127.0.0.1:8001/health
 ```
 
-This profile serves the native 262,144-token context with three DFlash2 drafts per round. Prompt, reasoning and final output share that window. A client that omits its output limit can generate until the remaining context is exhausted or the model stops. Up to eight requests share the 262,144-token INT8 KV pool. Use `-MaxContext` to size the window and pool together, or `-DefaultMaxTokens` to set a smaller default completion budget.
+This profile serves the native 262,144-token context with three DFlash2 drafts per round. Prompt, reasoning and final output share that window. A client that omits its output limit can generate until the remaining context is exhausted or the model stops. The launcher reserves 4 GiB of guest RAM and defaults to four concurrent requests sharing the 1,048,576-token INT8 KV pool, sized for four full context windows on the 96 GiB partition. Use `-KvCapacity` to size the shared pool, `-MaxContext` to size each window, or `-DefaultMaxTokens` to set a smaller default completion budget.
 
 The N1X launcher defaults to 4,096-token prefill chunks. Use `-PrefillChunk 8192` to reproduce the [long-prompt comparison](../bench/n1x/20261124-long-prefill.md).
 
 The N1X launcher enables `--fast-path preemption` so workers can grow their KV allocations as they generate.
 It uses 4 GiB of pinned host memory for prefix reuse and allows up to 300 seconds for preparation and admission.
-The longer deadline lets a worker wait through a cold prefill. Two near-full histories can still take turns
-in the shared pool. To apply these defaults to an existing n1x-ai service, run
+The longer deadline lets a worker wait through a cold prefill. To recreate an existing n1x-ai service with its configured profile, run
 `.\n1x.ps1 recreate -Profile infernix-hc4` and then `.\n1x.ps1 wait -Profile infernix-hc4`.
 See the [worker admission measurements](../bench/n1x/20261123-admission-experiments.md)
 and [host prefix-cache comparison](../bench/n1x/20261123-partition-comparison.md).

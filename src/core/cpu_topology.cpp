@@ -48,10 +48,11 @@ std::vector<PhysicalCore> physical_cores() {
     std::string text;
     if (!read_text("/sys/devices/system/cpu/online", text) || !parse_cpu_mask(text, online)) { return cores; }
 
-    bool hybrid = false;
-    if (core::hybrid_cpu()) {
-        hybrid = true;
-        const auto perf_list = core::performance_cpus();
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) { return {}; }
+    const auto perf_list = core::performance_cpus();
+    bool hybrid = !perf_list.empty();
+    if (hybrid) {
         for (int c : perf_list) {
             if (c >= 0 && c < 64) { performance |= (std::uint64_t{1} << c); }
         }
@@ -61,7 +62,7 @@ std::vector<PhysicalCore> physical_cores() {
 
     std::map<std::pair<int, int>, std::size_t> index; // (package, core id) -> cores[i]
     for (int cpu = 0; cpu < 64; ++cpu) {
-        if (((online >> cpu) & 1U) == 0) { continue; }
+        if (((online >> cpu) & 1U) == 0 || !CPU_ISSET(cpu, &allowed)) { continue; }
         const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
         std::string package, core;
         if (!read_text(base + "physical_package_id", package) || !read_text(base + "core_id", core)) { return {}; }
@@ -123,7 +124,8 @@ bool read_sysfs_long(std::string_view path, long long& out) {
     if (!(file >> t)) { return false; }
     const auto* begin = t.data();
     const auto* end   = t.data() + t.size();
-    const auto result = std::from_chars(begin, end, out);
+    const bool hex = t.starts_with("0x") || t.starts_with("0X");
+    const auto result = std::from_chars(begin + (hex ? 2 : 0), end, out, hex ? 16 : 10);
     return result.ec == std::errc{} && result.ptr == end;
 }
 
@@ -159,31 +161,11 @@ std::vector<int> online_cpus() {
     std::ifstream file("/sys/devices/system/cpu/online");
     std::string t;
     if (!file || !(file >> t)) { return {}; }
-    return parse_cpu_list(t);
-}
-
-// A capacity for each online CPU from one uniform source, so the values stay comparable: the
-// normalized cpu_capacity (0..1024) if present for every CPU, else the cpufreq ceiling.
-// Returns the per-CPU capacity in list order, or an empty vector if neither source covers all CPUs.
-std::vector<long long> read_capacities(const std::vector<int>& cpus) {
-    std::vector<long long> capacity(cpus.size(), 0);
-    bool complete = true;
-    for (std::size_t i = 0; i < cpus.size(); ++i) {
-        if (!read_sysfs_long("/sys/devices/system/cpu/cpu" + std::to_string(cpus[i]) + "/cpu_capacity", capacity[i])) {
-            complete = false;
-            break;
-        }
-    }
-    if (complete) { return capacity; }
-    complete = true;
-    for (std::size_t i = 0; i < cpus.size(); ++i) {
-        if (!read_sysfs_long("/sys/devices/system/cpu/cpu" + std::to_string(cpus[i]) + "/cpufreq/cpuinfo_max_freq",
-                             capacity[i])) {
-            complete = false;
-            break;
-        }
-    }
-    return complete ? capacity : std::vector<long long>{};
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) { return {}; }
+    auto cpus = parse_cpu_list(t);
+    std::erase_if(cpus, [&](int cpu) { return cpu >= CPU_SETSIZE || !CPU_ISSET(cpu, &allowed); });
+    return cpus;
 }
 
 // Performance-class ARM Cortex part numbers (midr_EL1 bits [15:4]), used only when neither sysfs
@@ -199,74 +181,59 @@ bool arm_performance_part(long long midr) {
 
 } // namespace
 
-bool hybrid_cpu() {
-    const std::vector<int> cpus = online_cpus();
-    if (cpus.size() < 2) { return false; }
-    const std::vector<long long> capacity = read_capacities(cpus);
-    if (!capacity.empty()) {
-        const long long max_capacity = *std::max_element(capacity.begin(), capacity.end());
-        const long long min_capacity = *std::min_element(capacity.begin(), capacity.end());
-        // A real tier gap: the big tier is at least 20% above the small tier. Grace reads 997/718.
-        return max_capacity >= min_capacity + min_capacity / 5;
-    }
-    // Fall back to the ARM part number for each CPU; hybrid when the set mixes big and small parts.
-    bool big = false, little = false;
-    for (const int cpu : cpus) {
-        long long midr = 0;
-        if (!read_sysfs_long("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/regs/identification/midr_el1",
-                             midr)) {
-            return false;
+std::vector<int> detail::performance_cpus_from_sysfs(const std::string& root, const std::vector<int>& cpus) {
+    if (cpus.size() < 2) { return {}; }
+    std::vector<long long> readings(cpus.size());
+    auto read_all = [&](const char* field) {
+        for (std::size_t i = 0; i < cpus.size(); ++i) {
+            if (!read_sysfs_long(root + "/cpu" + std::to_string(cpus[i]) + field, readings[i]) || readings[i] <= 0) {
+                return false;
+            }
         }
-        if (arm_performance_part(midr)) { big = true; } else { little = true; }
+        return true;
+    };
+    // Virtual CPUs may all report 1024 even when another source exposes distinct tiers.
+    for (const char* field : {"/cpu_capacity", "/cpufreq/cpuinfo_max_freq"}) {
+        if (!read_all(field)) { continue; }
+        const auto [low, high] = std::minmax_element(readings.begin(), readings.end());
+        if (*high == *low || *high < *low + *low / 5) { continue; }
+        std::vector<int> big;
+        for (std::size_t i = 0; i < cpus.size(); ++i) {
+            if (readings[i] >= *high - *high / 10) { big.push_back(cpus[i]); }
+        }
+        return big;
     }
-    return big && little;
+
+    if (!read_all("/regs/identification/midr_el1")) { return {}; }
+    std::vector<int> big;
+    for (std::size_t i = 0; i < cpus.size(); ++i) {
+        if (arm_performance_part(readings[i])) { big.push_back(cpus[i]); }
+    }
+    if (big.size() == cpus.size()) { big.clear(); }
+    return big;
 }
 
 std::vector<int> performance_cpus() {
-    if (!hybrid_cpu()) { return {}; }
-    const std::vector<int> cpus = online_cpus();
-    const std::vector<long long> capacity = read_capacities(cpus);
-    std::vector<int> big;
-    if (!capacity.empty()) {
-        const long long max_capacity = *std::max_element(capacity.begin(), capacity.end());
-        for (std::size_t i = 0; i < cpus.size(); ++i) {
-            if (capacity[i] >= max_capacity - max_capacity / 10) { big.push_back(cpus[i]); }
-        }
-    } else {
-        for (const int cpu : cpus) {
-            long long midr = 0;
-            if (!read_sysfs_long("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/regs/identification/midr_el1",
-                                 midr)) {
-                return {};
-            }
-            if (!arm_performance_part(midr)) {
-                continue;
-            }
-            big.push_back(cpu);
-        }
-    }
-    std::sort(big.begin(), big.end());
-    return big;
+    return detail::performance_cpus_from_sysfs("/sys/devices/system/cpu", online_cpus());
 }
+
+bool hybrid_cpu() { return !performance_cpus().empty(); }
 
 } // namespace core
 
 std::uint64_t slow_core_cpus() {
-    static const std::uint64_t slow = [] {
-        const std::vector<PhysicalCore> cores = physical_cores();
-        if (cores.empty()) { return std::uint64_t{0}; }
-        std::uint8_t lowest = 255, highest = 0;
-        for (const PhysicalCore& core : cores) {
-            lowest  = std::min(lowest, core.efficiency);
-            highest = std::max(highest, core.efficiency);
-        }
-        std::uint64_t mask = 0;
-        if (lowest != highest) {
-            for (const PhysicalCore& core : cores) { mask |= core.efficiency == lowest ? core.cpus : 0; }
-        }
-        return mask;
-    }();
-    return slow;
+    const std::vector<PhysicalCore> cores = physical_cores();
+    if (cores.empty()) { return std::uint64_t{0}; }
+    std::uint8_t lowest = 255, highest = 0;
+    for (const PhysicalCore& core : cores) {
+        lowest  = std::min(lowest, core.efficiency);
+        highest = std::max(highest, core.efficiency);
+    }
+    std::uint64_t mask = 0;
+    if (lowest != highest) {
+        for (const PhysicalCore& core : cores) { mask |= core.efficiency == lowest ? core.cpus : 0; }
+    }
+    return mask;
 }
 
 } // namespace infernix

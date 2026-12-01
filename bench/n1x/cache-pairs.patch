@@ -1,0 +1,44 @@
+diff --git a/LongTools.cs b/LongTools.cs
+index 08133b1..af53a30 100644
+--- a/LongTools.cs
++++ b/LongTools.cs
+@@ -12,2 +12,3 @@ sealed class LongTools : IDisposable
+     readonly int[] points;
++    int activePair;
+     readonly JsonObject host;
+@@ -29,6 +30,6 @@ sealed class LongTools : IDisposable
+     static string Question(int n, int turn) => $"Look up {(turn % 2 == 0 ? "inventory" : "price")} for SKU AX-{n}-{turn}. Use the appropriate tool. After its result return only SESSION_CODE:VALUE:BIRCH_CODE, using the archive codes and the returned count or price_cents. No other text.";
+-    static JsonObject Payload(int n, int chars)
++    JsonObject Payload(int n, int chars)
+     {
+         string f = LongContext.Fill("Archive reference: routine warehouse records are indexed and stored for later review.\n", chars);
+-        int a = chars / 10, b = chars * 9 / 10; string archive = f[..a] + $"\nAUTHORITATIVE session code: SESSION-{n:D4}.\n" + f[a..b] + $"\nAUTHORITATIVE birch code: BIRCH-{1748 + n}.\n" + f[b..];
++        int a = chars / 10, b = chars * 9 / 10; string archive = $"Archive series {target}-{points.Single()}-{activePair}-{n}.\n" + f[..a] + $"\nAUTHORITATIVE session code: SESSION-{n:D4}.\n" + f[a..b] + $"\nAUTHORITATIVE birch code: BIRCH-{1748 + n}.\n" + f[b..];
+         return Data.Obj(new
+@@ -123,6 +124,15 @@ sealed class LongTools : IDisposable
+         Save("run.json", meta);
+-        for (int n = 0; n < sessions; n++) { var (body, count) = await Calibrate(n); prepared.Add(body); calibration.Add(new { session = n, tokens = count }); }
+-        if (!replay) Save("calibration.json", calibration);
++
+         for (int repeat = 0; repeat < repeats; repeat++)
+         {
++            if (repeat % 2 == 0 || replay) {
++                activePair = repeat / 2;
++                prepared.Clear();
++                for (int n = 0; n < sessions; n++) {
++                    var (body, count) = await Calibrate(n);
++                    prepared.Add(body);
++                    calibration.Add(new { pair = activePair, session = n, tokens = count });
++                }
++                Save("calibration.json", calibration);
++            }
+             if (replay) { await Replay(prepared, repeat); continue; }
+@@ -142,2 +152,3 @@ sealed class LongTools : IDisposable
+                 {
++                    if (turn == 0) body.Remove("cache_salt");
+                     var timer = Stopwatch.StartNew(); if (turn > 0) body["messages"]!.AsArray().Add(LongContext.Message("user", Question(n, turn)));
+@@ -175,3 +186,3 @@ sealed class LongTools : IDisposable
+         var timer = Stopwatch.StartNew(); var watcher = Monitor(); JsonObject[] results;
+-        try { results = await LongContext.ParallelMap(Enumerable.Range(0, sessions), concurrency, Session); } finally { stop.Cancel(); await watcher; }
++        try { results = await LongContext.ParallelMap(Enumerable.Range(0, sessions), concurrency, Session); } finally { timer.Stop(); stop.Cancel(); await watcher; }
+         double elapsed = timer.Elapsed.TotalSeconds; int count = results.Sum(r => (int)r["correct_tasks"]!);

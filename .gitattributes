@@ -14,9 +14,11 @@
 /eval/corpora/** eol=lf
 /tools/freq_corpus/fixtures/** eol=lf
 /tools/chat_templates/** eol=lf
+/tools/run_server.sh eol=lf
 # Binary fixtures under those paths stay untouched.
 /bench/fixtures/**/*.png binary
 /tools/freq_corpus/fixtures/**/*.i64 binary
 
 # Unified diff context lines retain their leading space, including blank lines.
 /bench/n1x/dual-trial-ad1f9f94.patch -whitespace eol=lf
+/bench/n1x/cache-pairs.patch -whitespace eol=lf

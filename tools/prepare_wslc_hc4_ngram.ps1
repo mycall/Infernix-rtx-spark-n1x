@@ -3,15 +3,17 @@ param(
     [string]$NgramVolume='infernix-hc4-ple-a78ba00a',
     [string]$ModelsDirectory=(Join-Path $env:USERPROFILE 'models'),
     [string]$Image='infernix:n1x',
+    [string]$NgramPath,
     [switch]$PrintOnly
 )
 $ErrorActionPreference='Stop'
 $model='Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-HC4-W4Dense'
 $file='Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram'
-$source=Get-Item -LiteralPath (Join-Path $ModelsDirectory "$model/$file")
+if (!$NgramPath) { $NgramPath = Join-Path $ModelsDirectory "$model/$file" }
+$source=Get-Item -LiteralPath $NgramPath
 $stage=@'
 set -eu
-src="/src/$1"
+src="/src/$2"
 dst="/ple/$1"
 if test -e "$dst"; then
     cmp -s "$src" "$dst" || { echo "Volume contains a different n-gram table" >&2; exit 1; }
@@ -23,7 +25,7 @@ else
     ln "$tmp" "$dst" || cmp -s "$src" "$dst"
 fi
 '@
-$arguments=@('run','--rm','--pull','never','--mount',"type=bind,source=$($source.DirectoryName),target=/src,readonly",'--mount',"type=volume,source=$NgramVolume,target=/ple",'--entrypoint','/bin/sh',$Image,'-c',$stage.Replace("`r`n","`n"),'stage',$file)
+$arguments=@('run','--rm','--pull','never','--mount',"type=bind,source=$($source.DirectoryName),target=/src,readonly",'--mount',"type=volume,source=$NgramVolume,target=/ple",'--entrypoint','/bin/sh',$Image,'-c',$stage.Replace("`r`n","`n"),'stage',$file,$source.Name)
 if($PrintOnly){$arguments|ConvertTo-Json;return}
 & wslc volume inspect $NgramVolume 2>$null | Out-Null
 if($LASTEXITCODE){

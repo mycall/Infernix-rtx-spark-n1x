@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <set>
@@ -19,6 +21,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sched.h>
 
 namespace {
 
@@ -43,11 +46,15 @@ std::vector<int> online() {
     if (!(f >> text)) { return ids; }
     std::stringstream ss(text);
     std::string item;
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) { return {}; }
     while (std::getline(ss, item, ',')) {
         const auto dash = item.find('-');
         int lo = std::stoi(item.substr(0, dash));
         int hi = dash == std::string::npos ? lo : std::stoi(item.substr(dash + 1));
-        for (int c = lo; c <= hi; ++c) { ids.push_back(c); }
+        for (int c = lo; c <= hi; ++c) {
+            if (c < CPU_SETSIZE && CPU_ISSET(c, &allowed)) { ids.push_back(c); }
+        }
     }
     return ids;
 }
@@ -55,6 +62,28 @@ std::vector<int> online() {
 } // namespace
 
 int main() {
+    char tmp[] = "/tmp/infernix-topology-XXXXXX";
+    if (!mkdtemp(tmp)) { return 1; }
+    const std::filesystem::path root(tmp);
+    auto write = [&](int cpu, const char* field, const char* value) {
+        const auto path = root / ("cpu" + std::to_string(cpu)) / field;
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream(path) << value << '\n';
+    };
+    using infernix::core::detail::performance_cpus_from_sysfs;
+    for (int c : {1, 5, 9}) { write(c, "cpu_capacity", "1024"); }
+    write(1, "regs/identification/midr_el1", "0x00000000410fd871");
+    write(5, "regs/identification/midr_el1", "0x00000000410fd851");
+    write(9, "regs/identification/midr_el1", "0x00000000410fd851");
+    check(performance_cpus_from_sysfs(tmp, {1, 5}) == std::vector<int>{5}, "uniform capacity, interleaved ARM parts and restricted cpuset");
+    check(performance_cpus_from_sysfs(tmp, {5, 9}).empty(), "identical virtual CPUs stay unpinned");
+    write(1, "regs/identification/midr_el1", "0x12junk");
+    check(performance_cpus_from_sysfs(tmp, {1, 5}).empty(), "partial MIDR is unknown");
+    write(1, "cpufreq/cpuinfo_max_freq", "2000000");
+    write(5, "cpufreq/cpuinfo_max_freq", "3000000");
+    check(performance_cpus_from_sysfs(tmp, {1, 5}) == std::vector<int>{5}, "frequency tiers resolve uniform capacities");
+    std::filesystem::remove_all(root);
+
     // The default team leaves four logical CPUs, keeps at least one worker and never grows.
     using infernix::runtime::expert_offload::default_workers;
     check(default_workers(16, 16) == 12, "16 GGUF workers on 16 logical CPUs become 12");
@@ -128,8 +157,8 @@ int main() {
         const long long min_c = *std::min_element(capacity.begin(), capacity.end());
         // An asymmetric host has a real tier gap; a symmetric one does not.
         const bool expected_hybrid = max_c >= min_c + min_c / 5;
-        check(hybrid == expected_hybrid, "hybrid detection matches the independent capacity gap");
         if (expected_hybrid) {
+            check(hybrid, "hybrid detection recognizes the independent capacity gap");
             // The big set must be exactly the top-tier cores: no core strictly below the top tier,
             // and it must include the single highest-capacity core.
             const int best = static_cast<int>(std::distance(

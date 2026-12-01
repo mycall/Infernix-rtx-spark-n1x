@@ -38,6 +38,7 @@
 # Environment overrides:
 #   MODEL_PATH / NGRAM_PATH / NGRAM_RESIDENCY / NGRAM_CACHE_MIB (default: 16384)
 #   KV_DTYPE (default: int8; set k8v4 for >512K KV or RAM-resident N-gram)
+#   KV_CAPACITY (shared tokens, default: 1048576 for hc4, 524288 otherwise)
 #   VISION (default: 0 for hc4, 1 for local-f4)
 #   SPEC_BACKEND (default: mtp; set dflash2 to use draft model), NGRAM_DRAFT_TOKENS (default: 31),
 #   NGRAM_MIN_MATCH (default: 8), INFERNIX_NGRAM_WIDTH_COST (optional override)
@@ -61,7 +62,7 @@ NGRAM_DRAFT_TOKENS="${NGRAM_DRAFT_TOKENS:-31}"
 NGRAM_MIN_MATCH="${NGRAM_MIN_MATCH:-8}"
 NGRAM_CACHE_MIB="${NGRAM_CACHE_MIB:-16384}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-16384}"
-KV_CAPACITY="${KV_CAPACITY:-524288}"
+KV_CAPACITY_DEFAULT=524288
 HOST_CONTEXT_MIB="${HOST_CONTEXT_MIB:-4096}"
 THINKING_FLAG="${THINKING_FLAG:-}"
 REASONING_EFFORT="${REASONING_EFFORT:-medium}"
@@ -202,6 +203,7 @@ case "${MODEL_ALIAS}" in
         VISION_DEFAULT=1
         ;;
     hc4-w4dense|hc4)
+        KV_CAPACITY_DEFAULT=1048576
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-HC4-W4Dense"
         MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-HC4-W4Dense.infernix"
         NGRAM_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
@@ -217,6 +219,7 @@ case "${MODEL_ALIAS}" in
         ;;
 esac
 
+KV_CAPACITY="${KV_CAPACITY:-${KV_CAPACITY_DEFAULT}}"
 if [[ ! -f "${MODEL_PATH}" ]]; then
     echo "Error: Model weights not found: ${MODEL_PATH}" >&2
     exit 1

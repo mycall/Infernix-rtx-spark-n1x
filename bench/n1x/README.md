@@ -37,3 +37,72 @@ The single-session historical inventory follow-ups took 5.17 and 5.30 s on the s
 Extract `tar -xzf bench/n1x/benchmark-history.tar.gz` at the repository root to restore the original ignored `profiles/bench` runs, including commands, prompts, HTTP responses, traces and intermediate failures. Historical scripts retain their original machine paths. The complete isolated experiment is preserved in `dual-trial-ad1f9f94.patch` against its original revision, including the alternate cache boundary. Dual residency remains an experiment. The serving launcher runs DFlash2 alone.
 
 The original WSLC build recipe, GPU-memory probe source and output, build and launch logs, and first completion are in `wslc-bringup.tar.gz`.
+
+[Qwen profile comparison and native DS4 retest](20261129-qwen-profile-comparison.md)
+
+[N1X branch performance review and four-client comparison design](20261129-performance-review.md)
+
+## Current-model speed matrix
+
+Disposable HC4 and FastQ speed tests use a 1,048,576-token INT8 KV pool.
+Run `.\bench\n1x\Test-Speed.ps1 -ContextTokens 250000 -Concurrency 4` from the
+repo root to exercise four near-full histories. For two clients, use `-ContextTokens 250000 -Concurrency 2`.
+The per-client limit is 262,144 tokens. The benchmark runs its short controls first.
+
+For the CUDA 13.5 four-client comparison, start with a fresh server and run
+`.\bench\n1x\Test-Speed.ps1 -CachePairs -ContextTokens 250000 -Concurrency 4 -Repeats 2`.
+Each repeat measures four new histories and then replays those same histories.
+The early archive identifier varies by pair and client and is deterministic across
+engines. Starting another invocation against the same resident server can reuse it.
+Use the recorded initial cache hits to interpret each phase. Each phase gets its own
+summary row. Paired group wall time ends when the last client finishes. Earlier
+measurements also included the time to finish any in-flight observer request.
+The scores also record continuation TTFT and per-group Infernix prefill,
+decode, speculative and batch counters. Missing snapshots or a changed server start
+time leave the counter record empty. Local runs write one-second adapter samples to
+`gpu.csv` and the minimum sampled free memory to `gpu-summary.json`.
+Paired runs check the published port and CUDA version declared by the local WSLC
+image. A source build uses the CUDA 13.5.0 development and runtime images.
+The prior n1x-ai image declares CUDA 13.0.2 and is excluded from this comparison.
+
+To run FastQ-RHT16 after downloading its complete split artifact and n-gram,
+use the main `n1x` checkout. It includes the FastQ kernels and the later
+long-context EOS fix. Download the main `.infernix` and its adjacent
+`.infernix.part-0001` and `.infernix.part-0002` files into one directory.
+The HC4 n-gram on the comparison machine has the same SHA-256 as the published
+FastQ n-gram, `7545c15eb5db85e8ec8cec79777fdf68083b5321ce2046dd4e149fd75c81b366`.
+Pass that existing table to the runner to save a 27.13 GiB download.
+
+```powershell
+$stem = 'Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix'
+$fastqArtifact = "$env:USERPROFILE/models/$stem-FastQ-RHT16/$stem-FastQ-RHT16.infernix"
+$fastqNgram = "$env:USERPROFILE/models/$stem-HC4-W4Dense/$stem.ngram"
+.\bench\n1x\Test-Speed.ps1 -Profile infernix-fastq -FastQModelPath $fastqArtifact -FastQNgramPath $fastqNgram -ContextTokens 250000 -Concurrency 2
+```
+
+The text benchmark uses embedded MTP with automatic draft depth, expert A4
+activations, the draft head, a 1,048,576-token INT8 KV pool and 12,288-token
+prefill chunks. It uses 4 GiB each for the n-gram and host context caches.
+It uses the upstream draft expert pruning threshold of 0.10. Pass
+`-ExactDraftExperts` for the 0.0 control on a fresh disposable FastQ server.
+For a four-client comparison with the new HC4 default, pass
+`-ContextTokens 250000 -Concurrency 4 -KvCapacity 1048576` to FastQ and
+record peak dedicated memory. FastQ's headroom at this size still needs measurement.
+The disposable session follows the same cleanup path as HC4.
+
+Use PowerShell 7.2+, the .NET 11 SDK and runtime, and a sibling `n1x-ai` checkout containing commit `38cd442` (override with `-N1xAi`). Run one profile at a time. A local mutex serializes benchmark runs, and local measurements check for listeners on the other standard comparison ports (8000, 8001, 8081). Use the same N1X partition, power settings and background load for both profiles, with a freshly started server for each run. The [N1X launch recipe](../../docs/serving.md#hc4-w4dense-with-dflash2-on-n1x-under-wslc) builds and stages the Infernix service. The stock comparison profile uses the 96 GiB partition. Start the comparison profile before its run.
+
+```powershell
+.\bench\n1x\Test-Speed.ps1 -Profile infernix-hc4 -ContainerName infernix-n1x-hc4-256k -OutDir "$env:LOCALAPPDATA/infernix-bench/current-hc4"
+.\bench\n1x\Test-Speed.ps1 -Profile qwen38fn-best -ContainerName n1x-qwen38fn-best -OutDir "$env:LOCALAPPDATA/infernix-bench/current-best"
+```
+
+With the default HC4 endpoint on port 8001, a refused connection starts a disposable WSLC session. The runner builds the current checkout, stages the local n-gram, starts the daily launcher, and waits for the model. After measurement or a handled failure it releases the session and deletes its private storage and swap VHDX. Build and server logs stay with the results. If the host loses power or the runner is force-killed, `session.json` identifies the private session and temporary storage directory for recovery. The next disposable run builds again. To repeat with an exact saved image, pass `-ImageArchive <tar>` containing the `infernix:n1x` tag. The session loads that image and records its ID with the command line. The supplied archive belongs to the caller. A reachable server is reused. For an existing server, supply the actual container name for image and command provenance. Use `-Root` for a different endpoint or `-PrepareOnly` for an offline workload extraction and client build. Every invocation needs a new output folder. The script leaves both checkouts and the serving configuration untouched.
+
+For the native Windows DS4 comparison, start the sibling checkout with `..\ds4-dfm-rs\ds4-n1x.ps1 start -Profile qwen38fn-best` from the engine root. Run `.\bench\n1x\Test-Speed.ps1 -Profile ds4-native`, then stop that server with `..\ds4-dfm-rs\ds4-n1x.ps1 stop -Profile qwen38fn-best`. This profile uses port 8081 and runs the same short inventory, fixed-output and long-context workloads. Use `-ShortOnly` on any profile for the inventory and counting retest. The model ID is shared with vLLM. The score files identify the selected backend, and local native runs capture the listener executable and command line. The native Windows host exposes generation and health endpoints. Its client calibrates the periodic archive text with small one-token chat requests, then checks the actual initial prompt usage against the target (within eight tokens) on every measured history. Calibration time is outside group timing; short shared prefixes may be cached. Native runs omit the vLLM cache salt. Missing native scheduler metrics are recorded separately from task scores.
+
+The long-context client targets `net11.0` for all three profiles. The short inventory and counting workloads run in PowerShell. The defaults run six short inventory workflows and six exact 128-token counting controls, then 32K and 250K initial prompts at one and two clients. Each long group runs two three-turn histories. Each cell repeats twice. Compare correct/planned first, then median complete workflow seconds and follow-up seconds in `summary.csv`. Compare identical-output end-to-end rates across servers in `scores.jsonl`. The server decode column requires server timings. Scores and raw responses include token counts, cache reuse, long first-token times and failed groups. Missing group scores appear under `unscored_tasks`. A partial or failed run exits nonzero after writing its results.
+
+Compare the first short request separately from subsequent requests. The pinned long client salts vLLM histories and the archived Infernix adaptation omits that field. Check observed cached tokens before comparing cold prompt latency. Wall time for a group that dropped a history cannot establish a speed advantage. Model loading, disk I/O during startup, and quality outside these tasks require separate evidence.
+
+On November 29 the two HC4/DFlash2 host directories contained 97.18 GiB in file lengths, including the 27.13 GiB source n-gram. A staged WSLC n-gram can consume additional storage. The N1X host had no such named volume at inspection. For the retention decision, compare the current profile's fully correct workflow time on the context sizes and concurrency you use against that footprint. The [later same-partition comparison](20261123-partition-comparison.md#two-profiles-at-96-gib) and [long admission experiments](20261123-admission-experiments.md#full-histories) provide the historical controls.

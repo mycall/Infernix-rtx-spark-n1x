@@ -1,0 +1,140 @@
+diff --git a/LongTools.cs b/LongTools.cs
+index 08133b1..42bda3b 100644
+--- a/LongTools.cs
++++ b/LongTools.cs
+@@ -27,9 +27,10 @@ sealed class LongTools : IDisposable
+     void Save(string name, object data) => Data.Save(Path.Combine(dir, name), data);
+     void Log(string name, JsonObject row) => LongContext.Append(Path.Combine(dir, name), row, sync);
+     static string Question(int n, int turn) => $"Look up {(turn % 2 == 0 ? "inventory" : "price")} for SKU AX-{n}-{turn}. Use the appropriate tool. After its result return only SESSION_CODE:VALUE:BIRCH_CODE, using the archive codes and the returned count or price_cents. No other text.";
++    const string FillUnit = "Archive reference: routine warehouse records are indexed and stored for later review.\n";
+     static JsonObject Payload(int n, int chars)
+     {
+-        string f = LongContext.Fill("Archive reference: routine warehouse records are indexed and stored for later review.\n", chars);
++        string f = LongContext.Fill(FillUnit, chars);
+         int a = chars / 10, b = chars * 9 / 10; string archive = f[..a] + $"\nAUTHORITATIVE session code: SESSION-{n:D4}.\n" + f[a..b] + $"\nAUTHORITATIVE birch code: BIRCH-{1748 + n}.\n" + f[b..];
+         return Data.Obj(new
+         {
+@@ -46,24 +47,37 @@ sealed class LongTools : IDisposable
+             LongContext.Message("user",archive+"\n"+Question(n,0))}
+         });
+     }
+-    async Task<int> Count(JsonObject body)
++    async Task<int> ProbeCount(int session, int chars)
+     {
+-        for (int attempt = 0; ; attempt++)
+-        {
+-            try { return await LongContext.Count(client, body); }
+-            catch (Exception e) when (attempt < 2 && (e is HttpRequestException { StatusCode: null } or TaskCanceledException or IOException))
+-            { Console.WriteLine($"Tokenization transport retry {attempt + 1}: {e.Message}"); await Task.Delay(1000 * (attempt + 1)); }
+-        }
++        var body = Payload(session, chars);
++        body["stream"] = false;
++        body.Remove("stream_options");
++        body["max_tokens"] = 1;
++        var reply = await client.Get("/v1/chat/completions", body);
++        return (int)reply!["usage"]!["prompt_tokens"]!;
+     }
++
+     async Task<(JsonObject Body, int Tokens)> Calibrate(int n)
+     {
+-        int lo = 0, hi = target * 12;
++        // Adding ten filler units preserves the text boundaries at both
++        // inserted facts (10% and 90%). Probe a short interval on the actual
++        // renderer, then verify the extrapolation on every initial request.
++        int period = 10 * FillUnit.Length;
++        int start = 2 * period;
++        int lower = await ProbeCount(n, start);
++        int upper = await ProbeCount(n, start + period);
++        int delta = upper - lower;
++        if (delta <= 0) throw new InvalidDataException("Invalid native tokenizer calibration");
++        int cycles = Math.Max(0, (target - lower) / delta);
++        int lo = cycles == 0 ? 0 : start, hi = start + period;
+         while (lo <= hi)
+         {
+-            int mid = lo + (hi - lo) / 2; var body = Payload(n, mid); int tokens = await Count(body);
+-            if (Math.Abs(tokens - target) <= 8) return (body, tokens); if (tokens < target) lo = mid + 1; else hi = mid - 1;
++            int mid = (lo + hi) / 2;
++            int tokens = await ProbeCount(n, mid) + cycles * delta;
++            if (Math.Abs(tokens - target) <= 8) return (Payload(n, mid + cycles * period), tokens);
++            if (tokens < target) lo = mid + 1; else hi = mid - 1;
+         }
+-        throw new InvalidDataException("Cannot calibrate initial tool prompt");
++        throw new InvalidDataException("Cannot calibrate native tool prompt");
+     }
+     internal static bool Valid(JsonObject r, string name, string sku)
+     {
+@@ -87,8 +101,15 @@ sealed class LongTools : IDisposable
+     static bool Empty(JsonObject r) => string.IsNullOrWhiteSpace((string?)r["content"]) && (r["tool_calls"]?.AsArray().Count ?? 0) == 0;
+     async Task<JsonObject> Generate(JsonObject body, JsonObject tags, List<JsonObject>? requests = null)
+     {
+-        int count = await Count(body); if (count + 8192 > 262144) throw new InvalidDataException("Insufficient output reserve");
+-        double started = LongContext.Unix; var r = await client.Generate(body); bool match = Data.Integer(r["usage"]?["prompt_tokens"]) == count;
++        double started = LongContext.Unix; var r = await client.Generate(body);
++        if (r["usage"]?["prompt_tokens"] is not JsonValue reported)
++        {
++            Log("requests.jsonl", Data.Merge(tags, r, Data.Obj(new { request = body })));
++            throw new InvalidDataException("Native generation ended without prompt usage; inspect requests and server errors.");
++        }
++        int count = (int)reported;
++        bool match = body["messages"]!.AsArray().Count != 2 || Math.Abs(count - target) <= 8;
++        if (count + 8192 > 262144) throw new InvalidDataException("Insufficient output reserve");
+         if (tags.ContainsKey("diagnostic")) r["rendered_input_matches"] = match;
+         var row = Data.Merge(tags, r, Data.Obj(new { rendered_input = count, started_unix_s = started, request = body }));
+         Log("requests.jsonl", row); row.Remove("request"); requests?.Add(row);
+@@ -132,10 +153,10 @@ sealed class LongTools : IDisposable
+     }
+     async Task Group(List<JsonObject> prepared, int repeat, int concurrency)
+     {
+-        string label = $"r{repeat}-c{concurrency}"; var before = await Snapshot(label + "-before");
++        string label = $"r{repeat}-c{concurrency}";
+         async Task<JsonObject> Session(int n)
+         {
+-            var body = prepared[n].DeepClone().AsObject(); body["cache_salt"] = $"{id}-{label}-s{n}"; var requests = new List<JsonObject>(); int correct = 0;
++            var body = prepared[n].DeepClone().AsObject(); var requests = new List<JsonObject>(); int correct = 0;
+             try
+             {
+                 for (int turn = 0; turn < turns; turn++)
+@@ -155,29 +176,11 @@ sealed class LongTools : IDisposable
+             catch (Exception e) { Log("errors.jsonl", Data.Obj(new { group = label, session = n, error = e.ToString() })); }
+             return Data.Obj(new { session = n, correct_tasks = correct, planned_tasks = turns, requests });
+         }
+-        using var stop = new CancellationTokenSource();
+-        async Task Monitor()
+-        {
+-            using var observer = new ModelClient(url, 5);
+-            while (!stop.IsCancellationRequested)
+-            {
+-                try
+-                {
+-                    var m = await LongContext.Metrics(observer); JsonObject? memory = null;
+-                    try { memory = Data.Read(Path.Combine(Directory.GetCurrentDirectory(), ".state/n1x-qwen38fn-best/host.json")); } catch (Exception e) when (e is IOException or JsonException) { }
+-                    Log("scheduler.jsonl", Data.Obj(new { group = label, unix_s = LongContext.Unix, values = m.Values, host_memory = memory }));
+-                }
+-                catch (Exception e) { Log("scheduler.jsonl", Data.Obj(new { group = label, unix_s = LongContext.Unix, error = e.Message })); }
+-                try { await Task.Delay(2000, stop.Token); } catch (OperationCanceledException) { break; }
+-            }
+-        }
+-        var timer = Stopwatch.StartNew(); var watcher = Monitor(); JsonObject[] results;
+-        try { results = await LongContext.ParallelMap(Enumerable.Range(0, sessions), concurrency, Session); } finally { stop.Cancel(); await watcher; }
++        var timer = Stopwatch.StartNew(); var results = await LongContext.ParallelMap(Enumerable.Range(0, sessions), concurrency, Session);
+         double elapsed = timer.Elapsed.TotalSeconds; int count = results.Sum(r => (int)r["correct_tasks"]!);
+         var group = Data.Obj(new { group = label, concurrency, repeat, elapsed_s = elapsed, correct_tasks = count, planned_tasks = sessions * turns, sessions = results });
+         Save("partial-group.json", Data.Merge(group, Data.Obj(new { telemetry_complete = false })));
+-        var after = await Snapshot(label + "-after");
+-        group["correct_tasks_s"] = count / elapsed; const string k = "vllm:num_preemptions_total"; group["preemptions"] = after.Values.GetValueOrDefault(k) - before.Values.GetValueOrDefault(k);
++        group["correct_tasks_s"] = count / elapsed; group["preemptions"] = null; // The native host exposes no scheduler metrics.
+         groups.Add(group); Save("summary.json", groups);
+     }
+     static double? Counter(string raw, string name)
+diff --git a/ModelClient.cs b/ModelClient.cs
+index 0641739..ce534e4 100644
+--- a/ModelClient.cs
++++ b/ModelClient.cs
+@@ -46,6 +46,7 @@ sealed class ModelClient : IDisposable
+             string data = line[5..].Trim();
+             if (data == "[DONE]") { done = true; break; }
+             var e = JsonNode.Parse(data)!;
++            if (e["error"] is JsonNode error) throw new InvalidDataException("Native generation failed: " + error.ToJsonString());
+             if (e["usage"] is JsonObject { Count: > 0 } u) usage = u;
+             if (e["metrics"] is JsonObject { Count: > 0 } m) metrics = m;
+             foreach (var choice in e["choices"]?.AsArray() ?? [])
