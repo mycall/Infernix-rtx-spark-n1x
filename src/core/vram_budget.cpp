@@ -10,7 +10,11 @@
 #include <stdexcept>
 #include <string>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 namespace infernix {
 namespace {
@@ -29,9 +33,15 @@ std::function<VramSnapshot()>& fake_source() {
 class Nvml {
 public:
     explicit Nvml(const cudaDeviceProp& props, int cuda_device = 0) {
+#ifdef _WIN32
+        library_ = ::LoadLibraryW(L"nvml.dll");
+        if (library_ == nullptr) { return; }
+        const auto symbol = [&](const char* name) { return ::GetProcAddress(library_, name); };
+#else
         library_ = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
         if (library_ == nullptr) { return; }
         const auto symbol = [&](const char* name) { return ::dlsym(library_, name); };
+#endif
         init_         = reinterpret_cast<int (*)()>(symbol("nvmlInit_v2"));
         shutdown_     = reinterpret_cast<int (*)()>(symbol("nvmlShutdown"));
         by_pci_       = reinterpret_cast<int (*)(const char*, void**)>(symbol("nvmlDeviceGetHandleByPciBusId_v2"));
@@ -92,11 +102,19 @@ private:
         initialized_ = false;
         device_      = nullptr;
         if (library_ == nullptr) { return; }
+#ifdef _WIN32
+        ::FreeLibrary(library_);
+#else
         ::dlclose(library_);
+#endif
         library_ = nullptr;
     }
 
+#ifdef _WIN32
+    HMODULE library_ = nullptr;
+#else
     void* library_ = nullptr;
+#endif
     int (*init_)()                         = nullptr;
     int (*shutdown_)()                     = nullptr;
     int (*by_pci_)(const char*, void**)    = nullptr;

@@ -1,24 +1,14 @@
 #include "ops/offloaded_sparse_moe/cpu/expert_team.h"
 #include "core/cpu_topology.h"
 
-#if defined(_WIN32)
-#    ifndef WIN32_LEAN_AND_MEAN
-#        define WIN32_LEAN_AND_MEAN
-#    endif
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
-#    include <windows.h>
+#if defined(_MSC_VER) && defined(_M_ARM64)
+#    include <intrin.h>
 #endif
 
 #include <stdexcept>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #    include <immintrin.h>
-#endif
-#if defined(__linux__)
-#    include <pthread.h>
-#    include <sched.h>
 #endif
 
 namespace infernix::ops::offloaded_moe {
@@ -27,23 +17,10 @@ namespace {
 inline void cpu_relax() {
 #if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
 #elif defined(__aarch64__)
     __asm__ __volatile__("yield" ::: "memory");
-#endif
-}
-
-void pin_current_thread(std::uint64_t cpus) {
-#if defined(__linux__)
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    for (int c = 0; c < 64; ++c) {
-        if (((cpus >> c) & 1U) != 0) { CPU_SET(c, &set); }
-    }
-    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-#elif defined(_WIN32)
-    (void)SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(cpus));
-#else
-    (void)cpus;
 #endif
 }
 
@@ -133,7 +110,7 @@ CpuExpertTeam::CpuExpertTeam(Options options)
     for (int w = 1; w < workers_; ++w) {
         const std::uint64_t cpus = w < static_cast<int>(options.cpus.size()) ? options.cpus[static_cast<std::size_t>(w)] : 0;
         threads_.emplace_back([this, w, cpus] {
-            if (cpus != 0) { pin_current_thread(cpus); }
+            (void)set_current_thread_cpus(cpus);
             worker_main(w);
         });
     }
@@ -592,13 +569,7 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat h
         const std::size_t counters = jobs.size() * static_cast<std::size_t>(shape_.intermediate / 32);
         for (std::size_t i = 0; i < counters; ++i) { h8_units_[i].store(0, std::memory_order_relaxed); }
     }
-    cpu_set_t saved;
-    const bool pin_caller = !cpus_.empty() && workers_ > 1;
-    if (pin_caller) {
-        CPU_ZERO(&saved);
-        (void)pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved);
-        pin_current_thread(cpus_[0]);
-    }
+    ScopedThreadCpus placement(!cpus_.empty() && workers_ > 1 ? cpus_[0] : 0);
     jobs_      = jobs;
     heartbeat_ = heartbeat;
     if (ggml) { // each job's countdowns, published by the epoch below
@@ -617,7 +588,6 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat h
     if (sleepers_.load(std::memory_order_acquire) > 0) { epoch_.notify_all(); }
     work(0);
     while (finished_.load(std::memory_order_acquire) != workers_ - 1) { cpu_relax(); }
-    if (pin_caller) { (void)pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved); }
     jobs_      = {};
     heartbeat_ = {};
 }

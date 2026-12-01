@@ -9,7 +9,6 @@
 #include <cstring>
 #include <stdexcept>
 
-#include <sys/auxv.h>
 
 #define INFERNIX_MOE_NEON 1
 

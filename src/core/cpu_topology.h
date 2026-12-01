@@ -61,10 +61,12 @@ private:
 
 namespace core {
 
+#ifndef _WIN32
 namespace detail {
 // Classify a sorted list of allowed CPU IDs against one mounted Linux CPU sysfs tree.
 std::vector<int> performance_cpus_from_sysfs(const std::string& root, const std::vector<int>& cpus);
 }
+#endif
 
 // The allowed performance-tier logical CPUs, sorted by CPU ID; empty when the host is
 // symmetric (all cores one tier) or the topology is unavailable. A homogeneous host therefore

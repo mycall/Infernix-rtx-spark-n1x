@@ -13,7 +13,11 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <pthread.h>
+#endif
 
 namespace moe      = infernix::ops::offloaded_moe;
 namespace fixtures = infernix::test::offloaded_moe;
@@ -144,19 +148,27 @@ void test_placement_policy() {
                              .cpus = moe::CpuExpertTeam::placement_cpus(4)});
     // The one-to-one assignment pins worker 0 (the caller) only for a round and gives its prior
     // affinity back: a caller left on one core would strand the engine's main thread.
-    cpu_set_t before;
-    CPU_ZERO(&before);
-    pthread_getaffinity_np(pthread_self(), sizeof(before), &before);
-    const int before_count = CPU_COUNT(&before);
+#ifdef _WIN32
+    GROUP_AFFINITY before{};
+    check(GetThreadGroupAffinity(GetCurrentThread(), &before) != 0, "read initial thread affinity");
+#else
+    cpu_set_t before{};
+    check(pthread_getaffinity_np(pthread_self(), sizeof(before), &before) == 0, "read initial thread affinity");
+#endif
     for (int n_jobs : {1, 3, 5}) {
         Round r = make_round(rng, pool, n_jobs);
         team.run(r.jobs);
         if (!equal(r)) { check(false, "pinned team output equals expert_forward"); }
     }
-    cpu_set_t after;
-    CPU_ZERO(&after);
-    pthread_getaffinity_np(pthread_self(), sizeof(after), &after);
-    check(CPU_COUNT(&after) == before_count, "the caller's affinity is restored after a round");
+#ifdef _WIN32
+    GROUP_AFFINITY after{};
+    check(GetThreadGroupAffinity(GetCurrentThread(), &after) && before.Group == after.Group &&
+              before.Mask == after.Mask, "the caller's affinity is restored after a round");
+#else
+    cpu_set_t after{};
+    check(pthread_getaffinity_np(pthread_self(), sizeof(after), &after) == 0 && CPU_EQUAL(&before, &after),
+          "the caller's affinity is restored after a round");
+#endif
 }
 
 void test_many_rounds_with_parking() {

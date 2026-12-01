@@ -10,7 +10,11 @@ add_library(infernix_offloaded_moe_cpu STATIC
   "${CMAKE_CURRENT_LIST_DIR}/cpu/fp8_expert.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/cpu/expert_team.cpp")
 infernix_internal_includes(infernix_offloaded_moe_cpu)
-target_compile_options(infernix_offloaded_moe_cpu PRIVATE -ffp-contract=off -fno-fast-math)
+if(MSVC)
+  target_compile_options(infernix_offloaded_moe_cpu PRIVATE /fp:strict)
+else()
+  target_compile_options(infernix_offloaded_moe_cpu PRIVATE -ffp-contract=off -fno-fast-math)
+endif()
 target_link_libraries(infernix_offloaded_moe_cpu PUBLIC Threads::Threads infernix_core)
 target_link_libraries(infernix_ops PUBLIC infernix_offloaded_moe_cpu)
 

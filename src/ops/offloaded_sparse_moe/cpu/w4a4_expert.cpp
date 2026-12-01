@@ -7,7 +7,11 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/auxv.h>
+#endif
 
 #define INFERNIX_MOE_NEON 1
 
@@ -49,9 +53,9 @@ void row_sums_scalar(const std::uint8_t* matrix, int blocks, int rg_begin, int r
 inline void prefetch_unit(const std::uint8_t* unit, int distance) {
     if (distance > 0) {
         const char* p = reinterpret_cast<const char*>(unit) + distance;
-        __builtin_prefetch(p);
-        __builtin_prefetch(p + 64);
-        __builtin_prefetch(p + 128);
+        neon::prefetch_read(p);
+        neon::prefetch_read(p + 64);
+        neon::prefetch_read(p + 128);
     }
 }
 
@@ -186,6 +190,10 @@ struct CpuFeatures {
 CpuFeatures detect_features() {
     CpuFeatures f;
     f.neon = true; // AArch64 always has Advanced SIMD
+#ifdef _WIN32
+    f.dotprod = IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE);
+    f.i8mm = IsProcessorFeaturePresent(PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE);
+#else
     const unsigned long hwcap  = getauxval(AT_HWCAP);
     const unsigned long hwcap2 = getauxval(AT_HWCAP2);
 #    ifndef HWCAP_ASIMDDP
@@ -196,6 +204,7 @@ CpuFeatures detect_features() {
 #    endif
     f.dotprod = (hwcap & HWCAP_ASIMDDP) != 0;
     f.i8mm    = (hwcap2 & HWCAP2_I8MM) != 0;
+#endif
     return f;
 }
 

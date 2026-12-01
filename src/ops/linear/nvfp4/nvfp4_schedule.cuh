@@ -157,7 +157,7 @@ inline constexpr Nvfp4A4TmaPromotions kNvfp4A4TmaL2_128B{
     CU_TENSOR_MAP_L2_PROMOTION_L2_128B};
 
 template <int BlockTokens, int Stages, int MinBlocksPerSm,
-          Nvfp4A4TmaPromotions Promotions = kNvfp4A4TmaWeightCodeL2_128B, int Terms = 1,
+          const Nvfp4A4TmaPromotions& Promotions = kNvfp4A4TmaWeightCodeL2_128B, int Terms = 1,
           int BlockRows = 128>
 struct Nvfp4A4TmaMmaSchedule {
     static constexpr int kStaticK = 0;

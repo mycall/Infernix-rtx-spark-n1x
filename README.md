@@ -2,7 +2,7 @@
 
 **Infernix** is a high-performance, from-scratch C++20/CUDA inference engine for the Qwen3.5, Qwen3.6, Qwen3.8, and **Qwen3.8-Flash-Next** (`Qwen4ExpForCausalLM`) model families.
 
-For Windows on ARM64 with CUDA 13.5, see [N1X setup and serving](docs/serving.md#hc4-w4dense-with-dflash2-on-n1x-under-wslc) and [benchmark history](bench/n1x/README.md).
+The N1X supports a [native Windows ARM64 build](#native-windows-arm64-build-on-n1x). For WSLC, see [N1X setup and serving](docs/serving.md#hc4-w4dense-with-dflash2-on-n1x-under-wslc) and [benchmark history](bench/n1x/README.md).
 
 > **Project Lineage & DGX Spark (`GB10`) Retune:** This project is built on the **Infernix** inference engine (which originally began as a fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.com/Neroued) targeting the desktop RTX 5090 `sm_120a`) and has been **architecturally retuned end-to-end for the NVIDIA DGX Spark (`NVIDIA GB10`, Blackwell `sm_121a`)** on 64-bit Linux `aarch64`. Every CUDA kernel family, `/shapes/` dispatch table (`103/103` shapes), TMA descriptor policy, L2 cache swizzle, unified-memory (UMA) expert placement, and multi-row Multi-Token Prediction (MTP) speculative scheduler has been calibrated specifically for the GB10's **48 SMs**, **24 MiB L2 cache**, **128 GB unified LPDDR5X memory**, and **20-core Grace ARMv9.2 CPU**.
 
@@ -44,6 +44,42 @@ sudo apt-get update && sudo apt-get install -y \
   build-essential cmake ninja-build pkg-config \
   libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
   libcurl4-openssl-dev
+```
+
+### Native Windows ARM64 build on N1X
+
+Use the ARM64 Native Tools Command Prompt for Visual Studio with the ARM64 MSVC toolset,
+Windows SDK, CMake, Ninja and CUDA 13.5 installed. Set `VCPKG_ROOT` to a bootstrapped
+vcpkg checkout. From the repository root, run these commands in that prompt.
+
+```bat
+"%VCPKG_ROOT%\vcpkg.exe" install ffmpeg[core,avcodec,avformat,swscale]:arm64-windows curl[core,ssl]:arm64-windows libjpeg-turbo:arm64-windows --host-triplet arm64-windows
+cmake -S . -B build-win-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=arm64-windows -DVCPKG_HOST_TRIPLET=arm64-windows -DBUILD_TESTING=ON
+cmake --build build-win-arm64 --target infernix-serve
+set "PATH=%VCPKG_ROOT%\installed\arm64-windows\bin;%CUDA_PATH%\bin;%PATH%"
+build-win-arm64\apps\infernix-serve.exe --help
+```
+
+The server takes Windows paths for the model shards, template and n-gram file. Give the
+first `.infernix` file as the model argument and keep its `.part-*` files in the same
+directory.
+
+This is the tested FastQ-RHT16 launch in the same command prompt. It serves four lanes
+on loopback with a 262,144-token per-request limit.
+
+```bat
+set "MODEL_DIR=%USERPROFILE%\models\Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16"
+set "INFERNIX_EXPERTS_ON_GPU=1"
+set "INFERNIX_DRAFT_EXPERT_PRUNE=0.10"
+build-win-arm64\apps\infernix-serve.exe "%MODEL_DIR%\Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix" ^
+  --model-id infernix-fastq --chat-template tools/chat_templates/qwen3_8.jinja ^
+  --expert-a4-activations --spec mtp --draft-tokens auto --lm-head-draft ^
+  --ngram-volume "%MODEL_DIR%\Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram" ^
+  --ngram-residency volume --ngram-cache-mib 256 --ngram-draft-tokens 31 --ngram-min-match 8 ^
+  --kv-dtype k8v4 --max-context 262144 --kv-capacity 524288 --fast-path preemption ^
+  --host-context-mib 256 --max-concurrency 4 --prefill-chunk 16384 --pending-timeout-ms 300000 ^
+  --preserve-thinking --restore-tool-reasoning --reasoning-effort medium --reasoning-loop conclude ^
+  --tolerant-tool-calls --default-max-tokens 32768 --ram-free-mib 2048 --host 127.0.0.1 --port 18002
 ```
 
 ### 2. Build

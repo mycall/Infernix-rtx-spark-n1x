@@ -1032,10 +1032,9 @@ value member_expression::execute_impl(context& ctx) {
         if (is_val<value_int>(property)) {
             int64_t index = property->as_int();
             if (is_val<value_range>(object)) {
-                const auto* range       = cast_val<value_range>(object);
-                const __int128 position = index < 0 ? __int128(range->count) + index : index;
-                if (position >= 0 && position < range->count)
-                    val = range->item(static_cast<uint64_t>(position));
+                const auto* range = cast_val<value_range>(object);
+                const auto position = index < 0 ? range->count + uint64_t(index) : uint64_t(index);
+                if (position < range->count) val = range->item(position);
             } else if (is_val<value_array>(object)) {
                 auto& arr = object->as_array();
                 if (index < 0) { index += static_cast<int64_t>(arr.size()); }

@@ -5,6 +5,7 @@
 // No weight repack, device allocation, or global workspace is needed.
 #include "core/device.h"
 #include "core/pdl.cuh"
+#include "core/tma_descriptor_staging.cuh"
 #include "ops/common/math.h"
 #include "ops/common/mbarrier.cuh"
 #include "ops/common/memory.cuh"
@@ -144,11 +145,14 @@ void q4_prepare_tma_prefetch_shared() {
     }
 }
 
-template <class Cfg, bool Full, class Output, class Epilogue>
+template <bool InPlace, class Cfg, bool Full, class Output, class Epilogue>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q4_a16_tma_prefetch_kernel(
-    Q4LinearOperands operands, const __grid_constant__ Q4A16TmaDescriptors maps, Output output,
+    const __grid_constant__ NativeTmaParameter<Q4A16TmaDescriptors, InPlace> map_parameter, Q4LinearOperands operands, Output output,
     Epilogue epilogue, int token_begin, int token_count) {
     pdl::enter_streaming();
+    const auto& maps = native_tma_maps<Q4A16TmaDescriptors, InPlace>(map_parameter);
+    acquire_staged_tensor_map<InPlace>(&maps.x);
+    acquire_staged_tensor_map<InPlace>(&maps.codes);
     const auto* __restrict__ scales = operands.scales;
     const int m = operands.rows, k = Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k,
               n                     = token_begin + token_count;
@@ -394,27 +398,29 @@ void launch_q4_a16_tma_prefetch(const Q4LinearOperands& operands, Output output,
                                    CU_TENSOR_MAP_DATA_TYPE_UINT8, operands.k / 2, operands.rows,
                                    operands.k / 2, (Schedule::kBlockK / 2) * Schedule::kCodeGroup,
                                    Schedule::kBlockRows, CU_TENSOR_MAP_SWIZZLE_NONE);
-    for_each_token_slice(
-        operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
-            const dim3 grid(static_cast<unsigned>(operands.rows / Schedule::kBlockRows),
-                            static_cast<unsigned>(div_up(count, Schedule::kBlockTokens)));
-            const auto launch = [&]<bool Full>() {
-                constexpr auto kernel =
-                    q4_a16_tma_prefetch_kernel<Schedule, Full, Output, Epilogue>;
-                constexpr int bytes = q4_mma_shared_bytes<Schedule, Epilogue>;
-                static_assert(bytes >= sizeof(Q4A16TmaPrefetchStorage<Schedule>) &&
-                              bytes <= 99 * 1024);
-                q4_prepare_tma_prefetch_shared<bytes, kernel>();
-                CUDA_CHECK(pdl::launch_with(
-                    dependency,
-                    {grid, dim3(Schedule::kThreads), static_cast<std::size_t>(bytes), stream},
-                    kernel, operands, maps, output, epilogue, offset, count));
-            };
-            if (count % Schedule::kBlockTokens == 0)
-                launch.template operator()<true>();
-            else
-                launch.template operator()<false>();
-        });
+    with_native_tma_maps(maps, stream, [&](auto in_place, const auto& map_parameter) {
+        for_each_token_slice(
+            operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
+                const dim3 grid(static_cast<unsigned>(operands.rows / Schedule::kBlockRows),
+                                static_cast<unsigned>(div_up(count, Schedule::kBlockTokens)));
+                const auto launch = [&]<bool Full>() {
+                    constexpr auto kernel =
+                        q4_a16_tma_prefetch_kernel<decltype(in_place)::value, Schedule, Full, Output, Epilogue>;
+                    constexpr int bytes = q4_mma_shared_bytes<Schedule, Epilogue>;
+                    static_assert(bytes >= sizeof(Q4A16TmaPrefetchStorage<Schedule>) &&
+                                  bytes <= 99 * 1024);
+                    q4_prepare_tma_prefetch_shared<bytes, kernel>();
+                    CUDA_CHECK(pdl::launch_with(
+                        dependency,
+                        {grid, dim3(Schedule::kThreads), static_cast<std::size_t>(bytes), stream},
+                        kernel, map_parameter, operands, output, epilogue, offset, count));
+                };
+                if (count % Schedule::kBlockTokens == 0)
+                    launch.template operator()<true>();
+                else
+                    launch.template operator()<false>();
+            });
+    });
 }
 
 } // namespace infernix::ops::detail

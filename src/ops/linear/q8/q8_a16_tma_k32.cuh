@@ -70,11 +70,14 @@ __device__ __forceinline__ int q8_tma_swizzle_k32(int row, int column) {
     return column ^ (((row >> 1) & 3) << 3);
 }
 
-template <class Cfg, bool Full, class Output, class Epilogue, class RowPolicy>
+template <bool InPlace, class Cfg, bool Full, class Output, class Epilogue, class RowPolicy>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tma_k32_kernel(
-    Q8LinearOperands operands, const __grid_constant__ Q8A16TmaDescriptors maps, Output output,
+    const __grid_constant__ NativeTmaParameter<Q8A16TmaDescriptors, InPlace> map_parameter, Q8LinearOperands operands, Output output,
     Epilogue epilogue, int token_begin, int token_count) {
     pdl::enter_streaming();
+    const auto& maps = native_tma_maps<Q8A16TmaDescriptors, InPlace>(map_parameter);
+    acquire_staged_tensor_map<InPlace>(&maps.x);
+    acquire_staged_tensor_map<InPlace>(&maps.codes);
     const auto* __restrict__ scales = operands.scales;
     const int m = operands.rows, k = Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k,
               n                     = token_begin + token_count;
@@ -357,30 +360,32 @@ void launch_q8_a16_tma_k32(const Q8LinearOperands& operands, Output output, Epil
         q8_a16_tensor_map(const_cast<std::uint8_t*>(operands.codes), CU_TENSOR_MAP_DATA_TYPE_UINT8,
                           operands.k, operands.rows, operands.k, 32 * Schedule::kCodeGroup,
                           RowPolicy::kTmaRowsPerPanel, CU_TENSOR_MAP_SWIZZLE_NONE);
-    for_each_token_slice(operands.tokens, 128, [&](int offset, int count) {
-        const auto launch = [&]<bool Full>() {
-            constexpr auto kernel =
-                q8_a16_tma_k32_kernel<Schedule, Full, Output, Epilogue, RowPolicy>;
-            constexpr int bytes = q8_mma_shared_bytes<Schedule, Epilogue>;
-            using Storage =
-                std::conditional_t<Schedule::kPrefetchCodes, Q8A16TmaK32PrefetchStorage<Schedule>,
-                                   Q8A16TmaK32Storage<Schedule>>;
-            static_assert(bytes >= sizeof(Storage) && bytes <= 99 * 1024);
-            q8_prepare_tma_shared<bytes, kernel>();
-            constexpr int ratio = Schedule::kBlockRows / RowPolicy::kOutputRowsPerCta;
-            static_assert(Schedule::kBlockRows % RowPolicy::kOutputRowsPerCta == 0);
-            static_assert(Schedule::kBlockRows % RowPolicy::kTmaRowsPerPanel == 0);
-            const dim3 grid(
-                static_cast<unsigned>(operands.rows / ratio / RowPolicy::kOutputRowsPerCta),
-                static_cast<unsigned>(div_up(count, 128)));
-            CUDA_CHECK(pdl::launch_with(
-                dependency, {grid, dim3(256), static_cast<std::size_t>(bytes), stream}, kernel,
-                operands, maps, output, epilogue, offset, count));
-        };
-        if (count % 128 == 0)
-            launch.template operator()<true>();
-        else
-            launch.template operator()<false>();
+    with_native_tma_maps(maps, stream, [&](auto in_place, const auto& map_parameter) {
+        for_each_token_slice(operands.tokens, 128, [&](int offset, int count) {
+            const auto launch = [&]<bool Full>() {
+                constexpr auto kernel =
+                    q8_a16_tma_k32_kernel<decltype(in_place)::value, Schedule, Full, Output, Epilogue, RowPolicy>;
+                constexpr int bytes = q8_mma_shared_bytes<Schedule, Epilogue>;
+                using Storage =
+                    std::conditional_t<Schedule::kPrefetchCodes, Q8A16TmaK32PrefetchStorage<Schedule>,
+                                       Q8A16TmaK32Storage<Schedule>>;
+                static_assert(bytes >= sizeof(Storage) && bytes <= 99 * 1024);
+                q8_prepare_tma_shared<bytes, kernel>();
+                constexpr int ratio = Schedule::kBlockRows / RowPolicy::kOutputRowsPerCta;
+                static_assert(Schedule::kBlockRows % RowPolicy::kOutputRowsPerCta == 0);
+                static_assert(Schedule::kBlockRows % RowPolicy::kTmaRowsPerPanel == 0);
+                const dim3 grid(
+                    static_cast<unsigned>(operands.rows / ratio / RowPolicy::kOutputRowsPerCta),
+                    static_cast<unsigned>(div_up(count, 128)));
+                CUDA_CHECK(pdl::launch_with(
+                    dependency, {grid, dim3(256), static_cast<std::size_t>(bytes), stream}, kernel,
+                    map_parameter, operands, output, epilogue, offset, count));
+            };
+            if (count % 128 == 0)
+                launch.template operator()<true>();
+            else
+                launch.template operator()<false>();
+        });
     });
 }
 

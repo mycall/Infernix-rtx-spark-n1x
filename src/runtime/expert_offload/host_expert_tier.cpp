@@ -2,6 +2,10 @@
 
 #include "core/cpu_topology.h"
 
+#if defined(_MSC_VER) && defined(_M_ARM64)
+#    include <intrin.h>
+#endif
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -48,7 +52,9 @@ std::uint64_t tag_of(std::uint64_t kind, std::uint64_t index, std::uint64_t segm
 // A spin-wait hint. AArch64's YIELD gives up the issue slot to the sibling thread without
 // leaving the loop; the empty fallback keeps the loop correct on any other target.
 void relax() {
-#if defined(__aarch64__)
+#if defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
+#elif defined(__aarch64__)
     asm volatile("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(_M_X64)
 #    if defined(_MSC_VER)

@@ -8,7 +8,7 @@ namespace {
 // half its M rows on padding. MinBlocksPerSm follows from the row count: the 64-row tile keeps two
 // CTAs resident per SM, the 128-row tile needs the whole register file for one.
 template <int K, int Tiled128Rows, int Tiled128Stages,
-          Nvfp4A4TmaPromotions Promotions = kNvfp4A4TmaWeightCodeL2_128B>
+          const Nvfp4A4TmaPromotions& Promotions = kNvfp4A4TmaWeightCodeL2_128B>
 void launch(const Nvfp4A4Operands& p, __nv_bfloat16* output, cudaStream_t stream) {
     const LinearBf16Output y{output, p.rows};
     if (p.scale_layout == Nvfp4ScaleLayout::Tiled128)
@@ -74,7 +74,7 @@ inline constexpr Nvfp4A4TmaPromotions kTmaAllL2_256B{
     CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
     CU_TENSOR_MAP_L2_PROMOTION_L2_256B};
 
-template <int K, Nvfp4A4TmaPromotions Promotions = kNvfp4A4TmaWeightCodeL2_128B>
+template <int K, const Nvfp4A4TmaPromotions& Promotions = kNvfp4A4TmaWeightCodeL2_128B>
 void launch_residual(const Nvfp4A4Operands& p, __nv_bfloat16* output, cudaStream_t stream) {
     const LinearBf16Output y{output, p.rows};
     // Support explicit Tiled256 residual scale layout (2 stages, 64-row weight panel to fit GB10's
@@ -109,7 +109,7 @@ void launch_residual(const Nvfp4A4Operands& p, __nv_bfloat16* output, cudaStream
 // The shape table's 64-row pair panel, over the same K set the public pair route serves. The
 // stage/occupancy pair is the one that fits the 99 KiB shared-memory limit with two activation
 // planes per stage and won the A/B recorded in the shape tables.
-template <int K, Nvfp4A4TmaPromotions Promotions = kNvfp4A4TmaWeightCodeL2_128B>
+template <int K, const Nvfp4A4TmaPromotions& Promotions = kNvfp4A4TmaWeightCodeL2_128B>
 void launch_residual_r64(const Nvfp4A4Operands& p, __nv_bfloat16* output, cudaStream_t stream) {
     const LinearBf16Output y{output, p.rows};
     launch_nvfp4_a4_tma_mma<Nvfp4ScheduleInstance<

@@ -265,7 +265,11 @@ const func_builtins& global_builtins() {
              args.ensure_vals<value_string>();
              std::string format = args.get_pos(0)->as_string().str();
              std::tm local{};
+#ifdef _WIN32
+             if (localtime_s(&local, &args.ctx.current_time) != 0) {
+#else
              if (!localtime_r(&args.ctx.current_time, &local)) {
+#endif
                  throw raised_exception("strftime_now: invalid time");
              }
              if (format.empty()) return mk_val<value_string>("");
@@ -764,17 +768,32 @@ const func_builtins& value_bool_t::get_builtins() const {
     throw not_implemented_exception("Array unique builtin not implemented");
 }
 
+// A range can span the entire signed domain. Its distances fit in uint64_t.
+static uint64_t magnitude(int64_t value) {
+    return value < 0 ? uint64_t{0} - uint64_t(value) : uint64_t(value);
+}
+
+static int64_t checked_range_offset(int64_t base, int64_t step, int64_t index) {
+    const bool decreasing = (step < 0) != (index < 0);
+    const uint64_t room = decreasing ? uint64_t(base) - uint64_t(INT64_MIN)
+                                     : uint64_t(INT64_MAX) - uint64_t(base);
+    const uint64_t stride = magnitude(step);
+    const uint64_t count = magnitude(index);
+    if (count && stride > room / count) throw raised_exception("range slice exceeds int64");
+    return static_cast<int64_t>(uint64_t(base) + uint64_t(step) * uint64_t(index));
+}
+
 value_range_t::value_range_t(int64_t start_, int64_t stop_, int64_t step_)
     : value_t(kind_id), start(start_), stop(stop_), step(step_), count(0) {
     if (!step) throw raised_exception("range() step argument must not be zero");
-    const __int128 distance = step > 0 ? __int128(stop) - start : __int128(start) - stop;
-    const __int128 stride   = step > 0 ? __int128(step) : -__int128(step);
-    if (distance > 0) count = static_cast<uint64_t>((distance - 1) / stride + 1);
+    if (step > 0 ? start >= stop : start <= stop) return;
+    const uint64_t distance = step > 0 ? uint64_t(stop) - uint64_t(start) : uint64_t(start) - uint64_t(stop);
+    count = (distance - 1) / magnitude(step) + 1;
 }
 
 value value_range_t::item(uint64_t index) const {
     if (index >= count) return mk_val<value_undefined>("range index");
-    return mk_val<value_int>(static_cast<int64_t>(__int128(start) + __int128(step) * index));
+    return mk_val<value_int>(static_cast<int64_t>(uint64_t(start) + uint64_t(step) * index));
 }
 
 bool value_range_t::contains(const value& item) const {
@@ -783,9 +802,10 @@ bool value_range_t::contains(const value& item) const {
     if (is_val<value_float>(item) && (!std::isfinite(number) || std::trunc(number) != number ||
                                       number < double(INT64_MIN) || number >= -double(INT64_MIN)))
         return false;
-    const __int128 difference = __int128(item->as_int()) - start;
-    return difference % step == 0 && difference / step >= 0 &&
-           static_cast<unsigned __int128>(difference / step) < count;
+    const int64_t candidate = item->as_int();
+    if (step > 0 ? candidate < start || candidate >= stop : candidate > start || candidate <= stop) return false;
+    const uint64_t distance = step > 0 ? uint64_t(candidate) - uint64_t(start) : uint64_t(start) - uint64_t(candidate);
+    return distance % magnitude(step) == 0;
 }
 
 string value_range_t::as_string() const {
@@ -852,15 +872,10 @@ const func_builtins& value_range_t::get_builtins() const {
             const auto bounds =
                 unicode::slice_indices(range->count, slice_bound(args.get_pos(1)),
                                        slice_bound(args.get_pos(2)), args.get_pos(3)->as_int());
-            const auto checked = [](__int128 n) {
-                if (n < INT64_MIN || n > INT64_MAX)
-                    throw raised_exception("range slice exceeds int64");
-                return static_cast<int64_t>(n);
-            };
             return mk_val<value_range>(
-                checked(__int128(range->start) + __int128(range->step) * bounds.start),
-                checked(__int128(range->start) + __int128(range->step) * bounds.stop),
-                checked(__int128(range->step) * bounds.step));
+                checked_range_offset(range->start, range->step, bounds.start),
+                checked_range_offset(range->start, range->step, bounds.stop),
+                checked_range_offset(0, range->step, bounds.step));
         };
         return result;
     }();

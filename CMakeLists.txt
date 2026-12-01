@@ -42,7 +42,27 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # Host CPU architecture optimizations for ARM64 (DGX Spark Cortex-X925 / Cortex-A725)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
+if(WIN32)
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles("
+    #if !defined(_M_ARM64) || defined(_M_ARM64EC) || defined(_M_X64)
+    #error Native Windows ARM64 required
+    #endif
+    int main() { return 0; }
+  " INFERNIX_NATIVE_WINDOWS_ARM64)
+  if(NOT INFERNIX_NATIVE_WINDOWS_ARM64)
+    message(FATAL_ERROR "Use an ARM64 MSVC target for the native N1X engine.")
+  endif()
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+  add_compile_options(
+    $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>
+    $<$<COMPILE_LANGUAGE:C,CXX>:/Zc:preprocessor>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>
+    $<$<COMPILE_LANGUAGE:C,CXX>:/arch:armv9.2>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/arch:armv9.2>
+  )
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
   add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:-march=armv9-a+simd+sve+sve2+i8mm+bf16>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-march=armv9-a+simd+sve+sve2+i8mm+bf16>

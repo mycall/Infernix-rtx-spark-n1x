@@ -5,7 +5,6 @@ add_library(infernix_core STATIC
   block_copy.cu
   copy_batch.cpp
   cpu_topology.cpp
-  gpu_telemetry.cpp
   evictable_weight_pool.cu
   vmm_arena.cu
   device.cu
@@ -39,3 +38,6 @@ add_library(infernix_core STATIC
 infernix_internal_includes(infernix_core)
 infernix_cuda_archive(infernix_core)
 target_link_libraries(infernix_core PUBLIC infernix_cuda_runtime CUDA::nvtx3 CUDA::cuda_driver Threads::Threads)
+if(WIN32)
+  target_link_libraries(infernix_core PRIVATE winmm)
+endif()

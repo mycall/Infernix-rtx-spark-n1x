@@ -21,7 +21,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sched.h>
+#endif
 
 namespace {
 
@@ -30,6 +34,18 @@ void check(bool ok, const char* what) {
     if (!ok) { std::cerr << "FAIL: " << what << "\n"; ++g_failures; }
 }
 
+#ifdef _WIN32
+std::vector<int> online() {
+    DWORD_PTR process = 0, system = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system)) { return {}; }
+    std::vector<int> ids;
+    while (process) {
+        ids.push_back(std::countr_zero(process));
+        process &= process - 1;
+    }
+    return ids;
+}
+#else
 long long read_long(const std::string& path, bool& ok) {
     std::ifstream f(path);
     long long v = 0;
@@ -59,9 +75,11 @@ std::vector<int> online() {
     return ids;
 }
 
+#endif
 } // namespace
 
 int main() {
+#ifndef _WIN32
     char tmp[] = "/tmp/infernix-topology-XXXXXX";
     if (!mkdtemp(tmp)) { return 1; }
     const std::filesystem::path root(tmp);
@@ -83,6 +101,7 @@ int main() {
     write(5, "cpufreq/cpuinfo_max_freq", "3000000");
     check(performance_cpus_from_sysfs(tmp, {1, 5}) == std::vector<int>{5}, "frequency tiers resolve uniform capacities");
     std::filesystem::remove_all(root);
+#endif
 
     // The default team leaves four logical CPUs, keeps at least one worker and never grows.
     using infernix::runtime::expert_offload::default_workers;
@@ -107,7 +126,7 @@ int main() {
     check(machine == 0 || process <= machine, "the process's logical CPUs are at most the machine's");
 
     const std::vector<int> cpus = online();
-    check(!cpus.empty(), "sysfs exposes an online CPU list");
+    check(!cpus.empty(), "the OS exposes allowed logical CPUs");
 
     const auto cores = infernix::physical_cores();
     if (!cores.empty()) {
@@ -129,6 +148,7 @@ int main() {
     }
     check(infernix::first_cpu(0) == -1, "an empty mask has no first CPU");
 
+#ifndef _WIN32
     // Read each CPU's normalized capacity independently.
     std::vector<long long> capacity;
     bool have_capacity = true;
@@ -139,6 +159,7 @@ int main() {
         capacity.push_back(v);
     }
 
+#endif
     const bool hybrid   = infernix::core::hybrid_cpu();
     const std::vector<int> big = infernix::core::performance_cpus();
 
@@ -152,6 +173,16 @@ int main() {
           "performance_cpus returns only online CPUs");
     check(distinct, "performance_cpus returns distinct, ascending CPU ids");
 
+#ifdef _WIN32
+    std::uint64_t seen = 0;
+    for (const auto& core : cores) { seen |= core.cpus; }
+    if (machine <= 64) {
+        check(std::popcount(seen) == cpus.size(), "physical cores cover the process affinity");
+        for (const int cpu : cpus) {
+            check((seen & (std::uint64_t{1} << cpu)) != 0, "every allowed CPU is represented");
+        }
+    }
+#else
     if (have_capacity) {
         const long long max_c = *std::max_element(capacity.begin(), capacity.end());
         const long long min_c = *std::min_element(capacity.begin(), capacity.end());
@@ -174,6 +205,8 @@ int main() {
             }
         }
     }
+
+#endif
 
     if (g_failures != 0) {
         std::cerr << g_failures << " cpu_topology check(s) failed\n";

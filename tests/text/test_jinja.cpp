@@ -38,6 +38,10 @@ int language_semantics() {
          {{"text", "北京🌏"}},
          "3|🌏|🌏京北||"},
         {"{% for c in text %}[{{ c }}]{% endfor %}", {{"text", "北京🌏"}}, "[北][京][🌏]"},
+        {"{% set r=range(lo,hi,hi) %}{{ r[-1] }}|{{ -1 in r }}|{{ hi in r }}|"
+         "{{ range(hi,lo,lo)[1] }}|{{ range(lo,hi)[-1] }}|{{ range(lo,0,2)[0:2][1] }}",
+         {{"lo", INT64_MIN}, {"hi", INT64_MAX}},
+         "9223372036854775806|True|False|-1|9223372036854775806|-9223372036854775806"},
         {"{% for i in range(1000000000000) %}{{ i }}{% break %}{% endfor %}", Json::object(), "0"},
         {"{% for x,y in [[1,2],[3]] %}{{ x }}{% break %}{% endfor %}", Json::object(), "1"},
         {"{% for i in [1,2] %}A{% if true %}B{% break %}C{% endif %}D{% else %}E{% endfor %}",

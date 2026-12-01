@@ -4,6 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -19,6 +23,15 @@
 
 namespace infernix::models::qwen4_exp {
 namespace {
+
+template<int Write, int Locality>
+inline void prefetch(const void* address) {
+#ifdef _MSC_VER
+    __prefetch(address);
+#else
+    __builtin_prefetch(address, Write, Locality);
+#endif
+}
 
 constexpr char kMagic[8]          = {'N', 'I', 'N', 'F', 'E', 'R', 'N', 'G'};
 constexpr std::uint32_t kVersion  = 1;
@@ -273,8 +286,8 @@ std::size_t NgramVolume::find_slot(std::uint32_t row, std::uint8_t set_bits) noe
     const std::size_t base = set_of(row) * kCacheWays;
     for (std::size_t w = 0; w < kCacheWays; ++w) {
         if (tags_[base + w] == row) {
-            if ((__atomic_load_n(&ref_bits_[base + w], __ATOMIC_RELAXED) & set_bits) != set_bits) {
-                __atomic_fetch_or(&ref_bits_[base + w], set_bits, __ATOMIC_RELAXED);
+            if ((std::atomic_ref(ref_bits_[base + w]).load(std::memory_order_relaxed) & set_bits) != set_bits) {
+                std::atomic_ref(ref_bits_[base + w]).fetch_or(set_bits, std::memory_order_relaxed);
             }
             return base + w;
         }
@@ -352,8 +365,8 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
             for (std::size_t i = lo; i < hi; ++i) {
                 if (i + kPrefetchDist < hi && rows[i + kPrefetchDist] < table_.rows) {
                     const std::uint64_t next_at = row_offset(rows[i + kPrefetchDist]);
-                    __builtin_prefetch(blocks + next_at, 0, 0);
-                    if (row_bytes > 64) { __builtin_prefetch(blocks + next_at + 64, 0, 0); }
+                    prefetch<0, 0>(blocks + next_at);
+                    if (row_bytes > 64) { prefetch<0, 0>(blocks + next_at + 64); }
                 }
                 if (rows[i] >= table_.rows) { throw std::out_of_range("n-gram row id outside the table"); }
                 const std::uint64_t at = row_offset(rows[i]);
@@ -385,7 +398,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
             std::uint64_t hits   = 0;
             for (std::size_t i = lo; i < hi; ++i) {
                 if (i + kPrefetchDist < hi && rows[i + kPrefetchDist] < table_.rows) {
-                    __builtin_prefetch(tags_.data() + set_of(rows[i + kPrefetchDist]) * kCacheWays, 0, 1);
+                    prefetch<0, 1>(tags_.data() + set_of(rows[i + kPrefetchDist]) * kCacheWays);
                 }
                 if (rows[i] >= table_.rows) { throw std::out_of_range("n-gram row id outside the table"); }
                 const std::size_t slot = find_slot(rows[i]);
@@ -410,7 +423,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
     } else {
         for (std::size_t i = 0; i < rows.size(); ++i) {
             if (i + kPrefetchDist < rows.size() && rows[i + kPrefetchDist] < table_.rows) {
-                __builtin_prefetch(tags_.data() + set_of(rows[i + kPrefetchDist]) * kCacheWays, 0, 1);
+                prefetch<0, 1>(tags_.data() + set_of(rows[i + kPrefetchDist]) * kCacheWays);
             }
             if (rows[i] >= table_.rows) { throw std::out_of_range("n-gram row id outside the table"); }
             const std::size_t slot = find_slot(rows[i]);
@@ -540,7 +553,7 @@ void NgramVolume::resolve_slots(std::span<const std::uint32_t> rows, std::span<s
             std::uint64_t hits   = 0;
             for (std::size_t i = lo; i < hi; ++i) {
                 if (i + kPrefetchDist < hi && rows[i + kPrefetchDist] < table_.rows) {
-                    __builtin_prefetch(tags_.data() + set_of(rows[i + kPrefetchDist]) * kCacheWays, 0, 1);
+                    prefetch<0, 1>(tags_.data() + set_of(rows[i + kPrefetchDist]) * kCacheWays);
                 }
                 if (rows[i] >= table_.rows) { throw std::out_of_range("n-gram row id outside the table"); }
                 const std::size_t slot = find_slot(rows[i], kRefBit);
@@ -566,7 +579,7 @@ void NgramVolume::resolve_slots(std::span<const std::uint32_t> rows, std::span<s
     } else {
         for (std::size_t i = 0; i < rows.size(); ++i) {
             if (i + kPrefetchDist < rows.size() && rows[i + kPrefetchDist] < table_.rows) {
-                __builtin_prefetch(tags_.data() + set_of(rows[i + kPrefetchDist]) * kCacheWays, 0, 1);
+                prefetch<0, 1>(tags_.data() + set_of(rows[i + kPrefetchDist]) * kCacheWays);
             }
             if (rows[i] >= table_.rows) { throw std::out_of_range("n-gram row id outside the table"); }
             const std::size_t slot = find_slot(rows[i], kRefBit);
@@ -598,13 +611,13 @@ void NgramVolume::resolve_slots(std::span<const std::uint32_t> rows, std::span<s
     const auto pin_hit_range = [&](std::size_t lo, std::size_t hi, bool atomic) {
         for (std::size_t i = lo; i < hi; ++i) {
             if (i + kPrefetchDist < hi && out_slots[i + kPrefetchDist] < kStagingSlotBit) {
-                __builtin_prefetch(ref_bits_.data() + out_slots[i + kPrefetchDist], 1, 1);
+                prefetch<1, 1>(ref_bits_.data() + out_slots[i + kPrefetchDist]);
             }
             const std::uint32_t s = out_slots[i];
             if (s < kStagingSlotBit) {
                 if (atomic) {
-                    if ((__atomic_load_n(&ref_bits_[s], __ATOMIC_RELAXED) & kPinBit) == 0U) {
-                        __atomic_fetch_or(&ref_bits_[s], kPinBit, __ATOMIC_RELAXED);
+                    if ((std::atomic_ref(ref_bits_[s]).load(std::memory_order_relaxed) & kPinBit) == 0U) {
+                        std::atomic_ref(ref_bits_[s]).fetch_or(kPinBit, std::memory_order_relaxed);
                     }
                 } else {
                     ref_bits_[s] |= kPinBit;
@@ -708,13 +721,13 @@ void NgramVolume::resolve_slots(std::span<const std::uint32_t> rows, std::span<s
         const auto unpin_out_range        = [&](std::size_t lo, std::size_t hi, bool atomic) {
             for (std::size_t i = lo; i < hi; ++i) {
                 if (i + kPrefetchDist < hi && out_slots[i + kPrefetchDist] < kStagingSlotBit) {
-                    __builtin_prefetch(ref_bits_.data() + out_slots[i + kPrefetchDist], 1, 1);
+                    prefetch<1, 1>(ref_bits_.data() + out_slots[i + kPrefetchDist]);
                 }
                 const std::uint32_t s = out_slots[i];
                 if (s < kStagingSlotBit) {
                     if (atomic) {
-                        if ((__atomic_load_n(&ref_bits_[s], __ATOMIC_RELAXED) & kPinBit) != 0U) {
-                            __atomic_fetch_and(&ref_bits_[s], kUnpinMask, __ATOMIC_RELAXED);
+                        if ((std::atomic_ref(ref_bits_[s]).load(std::memory_order_relaxed) & kPinBit) != 0U) {
+                            std::atomic_ref(ref_bits_[s]).fetch_and(kUnpinMask, std::memory_order_relaxed);
                         }
                     } else {
                         ref_bits_[s] &= kUnpinMask;

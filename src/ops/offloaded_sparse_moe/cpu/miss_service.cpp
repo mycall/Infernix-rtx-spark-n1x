@@ -2,6 +2,10 @@
 
 #include "core/nvtx.h"
 
+#if defined(_MSC_VER) && defined(_M_ARM64)
+#    include <intrin.h>
+#endif
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -45,6 +49,8 @@ void cuda_require(cudaError_t error, const char* what) {
 void relax() {
 #if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
 #elif defined(__aarch64__)
     __asm__ __volatile__("yield" ::: "memory");
 #endif

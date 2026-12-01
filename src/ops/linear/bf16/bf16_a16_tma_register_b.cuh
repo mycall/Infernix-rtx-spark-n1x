@@ -23,17 +23,20 @@ struct Bf16A16TmaRegisterBSchedule
     static_assert(BlockRows <= 256 && BlockTokens <= 256 && kSharedBytes <= 99 * 1024);
 };
 
-template <class Schedule, bool FullTokens, class Output, class Epilogue,
+template <bool InPlace, class Schedule, bool FullTokens, class Output, class Epilogue,
           class WeightAccess = Bf16ContiguousTmaWeightAccess>
 __global__ __launch_bounds__(
     Schedule::kThreads,
     gb10_bf16_clamp_min_blocks(Schedule::kMinBlocksPerSm,
                                bf16_tma_scratch_bytes<Schedule, Epilogue> +
                                    Schedule::kBarrierBytes)) void
-bf16_a16_tma_register_b_kernel(const __grid_constant__ Bf16TmaDescriptors descriptors,
+bf16_a16_tma_register_b_kernel(const __grid_constant__ NativeTmaParameter<Bf16TmaDescriptors, InPlace> map_parameter,
                                Output output, Epilogue epilogue, int rows, int input_rows,
                                int token_offset, int count) {
     pdl::enter_streaming();
+    const auto& descriptors = native_tma_maps<Bf16TmaDescriptors, InPlace>(map_parameter);
+    acquire_staged_tensor_map<InPlace>(&descriptors.weight);
+    acquire_staged_tensor_map<InPlace>(&descriptors.activation);
     constexpr int BR = Schedule::kBlockRows, BT = Schedule::kBlockTokens;
     constexpr int BK = Schedule::kBlockK, MT = Schedule::kMmaRows, NT = Schedule::kMmaTokens;
     constexpr int KS  = BK / 16;
@@ -145,29 +148,31 @@ void launch_bf16_a16_tma_register_b(const Bf16A16Operands& p, Output output, Epi
                                     cudaStream_t stream,
                                     pdl::Dependency dependency = pdl::Dependency::Serialized) {
     const auto descriptors = make_bf16_tma_descriptors<Schedule, WeightAccess>(p);
-    for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
-        const auto blocks = static_cast<std::int64_t>(bf16_predicated_rows<Schedule>
-                                                          ? div_up(p.rows, Schedule::kBlockRows)
-                                                          : p.rows / Schedule::kBlockRows) *
-                            div_up(count, Schedule::kBlockTokens);
-        if (blocks > 2147483647LL)
-            throw std::invalid_argument("BF16 register-B TMA grid exceeds CUDA grid.x capacity");
-        const auto launch = [&]<bool Full>() {
-            constexpr auto kernel =
-                bf16_a16_tma_register_b_kernel<Schedule, Full, Output, Epilogue, WeightAccess>;
-            constexpr int bytes =
-                bf16_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes;
-            bf16_prepare_shared<bytes, kernel>();
-            CUDA_CHECK(pdl::launch_with(
-                dependency,
-                {dim3(static_cast<unsigned>(blocks)), dim3(Schedule::kThreads),
-                 static_cast<std::size_t>(bytes), stream},
-                kernel, descriptors, output, epilogue, p.rows, p.k, offset, count));
-        };
-        if (count % Schedule::kBlockTokens == 0)
-            launch.template operator()<true>();
-        else
-            launch.template operator()<false>();
+    with_native_tma_maps(descriptors, stream, [&](auto in_place, const auto& map_parameter) {
+        for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
+            const auto blocks = static_cast<std::int64_t>(bf16_predicated_rows<Schedule>
+                                                              ? div_up(p.rows, Schedule::kBlockRows)
+                                                              : p.rows / Schedule::kBlockRows) *
+                                div_up(count, Schedule::kBlockTokens);
+            if (blocks > 2147483647LL)
+                throw std::invalid_argument("BF16 register-B TMA grid exceeds CUDA grid.x capacity");
+            const auto launch = [&]<bool Full>() {
+                constexpr auto kernel =
+                    bf16_a16_tma_register_b_kernel<decltype(in_place)::value, Schedule, Full, Output, Epilogue, WeightAccess>;
+                constexpr int bytes =
+                    bf16_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes;
+                bf16_prepare_shared<bytes, kernel>();
+                CUDA_CHECK(pdl::launch_with(
+                    dependency,
+                    {dim3(static_cast<unsigned>(blocks)), dim3(Schedule::kThreads),
+                     static_cast<std::size_t>(bytes), stream},
+                    kernel, map_parameter, output, epilogue, p.rows, p.k, offset, count));
+            };
+            if (count % Schedule::kBlockTokens == 0)
+                launch.template operator()<true>();
+            else
+                launch.template operator()<false>();
+        });
     });
 }
 

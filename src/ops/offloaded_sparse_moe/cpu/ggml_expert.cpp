@@ -82,7 +82,8 @@ inline std::uint32_t u32(const std::uint8_t* p) {
 // Byte e (0-7: bits 8h+0..8h+7 below, 8-15: bits 8h+8..8h+15) : 0xFF where that bit of `bits` is
 // set. vtstq gives all-ones for a nonzero AND, so the per-byte test is one instruction.
 inline void apply_signs(int8x16_t (&q)[2], std::uint32_t bits) {
-    const uint8x16_t lane_bits = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    static constexpr std::uint8_t bits_by_lane[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t lane_bits = vld1q_u8(bits_by_lane);
     for (int h = 0; h < 2; ++h) {
         const std::uint8_t b0 = static_cast<std::uint8_t>(bits >> (16 * h));
         const std::uint8_t b1 = static_cast<std::uint8_t>(bits >> (16 * h + 8));

@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/pdl.cuh"
+#include "core/tma_descriptor_staging.cuh"
 #include "ops/common/math.h"
 #include "ops/common/mbarrier.cuh"
 #include "ops/common/memory.cuh"
@@ -211,11 +212,14 @@ __device__ __forceinline__ int q8_tma_activation_col(int row, int column) {
     }
 }
 
-template <class Cfg, bool Full, class Output, class Epilogue, class RowPolicy>
+template <bool InPlace, class Cfg, bool Full, class Output, class Epilogue, class RowPolicy>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tma_mma_kernel(
-    Q8LinearOperands operands, const __grid_constant__ Q8A16TmaDescriptors maps, Output output,
+    const __grid_constant__ NativeTmaParameter<Q8A16TmaDescriptors, InPlace> map_parameter, Q8LinearOperands operands, Output output,
     Epilogue epilogue, int token_begin, int token_count) {
     pdl::enter_streaming();
+    const auto& maps = native_tma_maps<Q8A16TmaDescriptors, InPlace>(map_parameter);
+    acquire_staged_tensor_map<InPlace>(&maps.x);
+    acquire_staged_tensor_map<InPlace>(&maps.codes);
     const auto* __restrict__ scales = operands.scales;
     const int m = operands.rows, k = Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k,
               n                     = token_begin + token_count;
@@ -516,24 +520,26 @@ void launch_q8_a16_tma_mma(const Q8LinearOperands& operands, Output output, Epil
         q8_a16_tensor_map(const_cast<std::uint8_t*>(operands.codes), CU_TENSOR_MAP_DATA_TYPE_UINT8,
                           operands.k, operands.rows, operands.k, Schedule::kBlockK,
                           RowPolicy::kTmaRowsPerPanel, CU_TENSOR_MAP_SWIZZLE_NONE);
-    for_each_token_slice(tokens, Schedule::kBlockTokens, [&](int offset, int count) {
-        const dim3 grid(static_cast<unsigned>(div_up(operands.rows / ratio, RowPolicy::kOutputRowsPerCta)),
-                        static_cast<unsigned>(div_up(count, Schedule::kBlockTokens)));
-        const auto launch = [&]<bool Full>() {
-            constexpr auto kernel =
-                q8_a16_tma_mma_kernel<Schedule, Full, Output, Epilogue, RowPolicy>;
-            constexpr int bytes = q8_mma_shared_bytes<Schedule, Epilogue>;
-            static_assert(bytes >= sizeof(Q8A16TmaStorage<Schedule>) && bytes <= 99 * 1024);
-            q8_prepare_tma_shared<bytes, kernel>();
-            CUDA_CHECK(pdl::launch_with(
-                dependency,
-                {grid, dim3(Schedule::kThreads), static_cast<std::size_t>(bytes), stream}, kernel,
-                operands, maps, output, epilogue, offset, count));
-        };
-        if (operands.rows % Schedule::kBlockRows == 0 && count % Schedule::kBlockTokens == 0)
-            launch.template operator()<true>();
-        else
-            launch.template operator()<false>();
+    with_native_tma_maps(maps, stream, [&](auto in_place, const auto& map_parameter) {
+        for_each_token_slice(tokens, Schedule::kBlockTokens, [&](int offset, int count) {
+            const dim3 grid(static_cast<unsigned>(div_up(operands.rows / ratio, RowPolicy::kOutputRowsPerCta)),
+                            static_cast<unsigned>(div_up(count, Schedule::kBlockTokens)));
+            const auto launch = [&]<bool Full>() {
+                constexpr auto kernel =
+                    q8_a16_tma_mma_kernel<decltype(in_place)::value, Schedule, Full, Output, Epilogue, RowPolicy>;
+                constexpr int bytes = q8_mma_shared_bytes<Schedule, Epilogue>;
+                static_assert(bytes >= sizeof(Q8A16TmaStorage<Schedule>) && bytes <= 99 * 1024);
+                q8_prepare_tma_shared<bytes, kernel>();
+                CUDA_CHECK(pdl::launch_with(
+                    dependency,
+                    {grid, dim3(Schedule::kThreads), static_cast<std::size_t>(bytes), stream}, kernel,
+                    map_parameter, operands, output, epilogue, offset, count));
+            };
+            if (operands.rows % Schedule::kBlockRows == 0 && count % Schedule::kBlockTokens == 0)
+                launch.template operator()<true>();
+            else
+                launch.template operator()<false>();
+        });
     });
 }
 

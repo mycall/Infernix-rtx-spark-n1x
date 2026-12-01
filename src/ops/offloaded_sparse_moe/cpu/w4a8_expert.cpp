@@ -11,7 +11,11 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/auxv.h>
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #    include <immintrin.h>
@@ -282,9 +286,9 @@ INFERNIX_AVX2_ROWS_A8(rows_avxvnni, dot4_avxvnni)
 inline void prefetch_unit(const std::uint8_t* unit, int distance) {
     if (distance > 0) {
         const char* p = reinterpret_cast<const char*>(unit) + distance;
-        __builtin_prefetch(p);
-        __builtin_prefetch(p + 64);
-        __builtin_prefetch(p + 128);
+        neon::prefetch_read(p);
+        neon::prefetch_read(p + 64);
+        neon::prefetch_read(p + 128);
     }
 }
 
@@ -396,11 +400,15 @@ INFERNIX_NEON_ROWS_A8(rows_neon_asimd, neon::AsimdMad, /* baseline */)
 
 bool has_i8mm() {
     static const bool ok = [] {
+#ifdef _WIN32
+        return IsProcessorFeaturePresent(PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE) != FALSE;
+#else
         const unsigned long hwcap2 = getauxval(AT_HWCAP2);
 #ifndef HWCAP2_I8MM
 #    define HWCAP2_I8MM (1UL << 13)
 #endif
         return (hwcap2 & HWCAP2_I8MM) != 0;
+#endif
     }();
     return ok;
 }

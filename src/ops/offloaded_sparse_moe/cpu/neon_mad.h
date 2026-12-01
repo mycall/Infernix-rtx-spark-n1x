@@ -14,10 +14,16 @@
 
 #include <cstdint>
 
+#ifdef _MSC_VER
+#include <arm64_neon.h>
+#include <intrin.h>
+#define INFERNIX_TARGET(x)
+#else
 #include <arm_neon.h>
+#define INFERNIX_TARGET(x) __attribute__((target(x)))
+#endif
 
 #define INFERNIX_CPU_NEON 1
-#define INFERNIX_TARGET(x) __attribute__((target(x)))
 
 // FEAT_I8MM lives in arch=armv8.6-a: no earlier -a level and no bare "+i8mm" or "+dotprod" enables
 // the usdot intrinsic. The target has to be on the helper AND on every kernel that calls it, because
@@ -27,6 +33,14 @@
 #if defined(INFERNIX_CPU_NEON)
 
 namespace infernix::ops::offloaded_moe::neon {
+
+inline void prefetch_read(const void* address) {
+#ifdef _MSC_VER
+    __prefetch(address);
+#else
+    __builtin_prefetch(address);
+#endif
+}
 
 // Baseline AArch64 (FEAT_ASIMD only): unsigned weight x signed activation widened to int16 and
 // accumulated as smlal pairs. 16 elements per call into one int32x4 accumulator.
