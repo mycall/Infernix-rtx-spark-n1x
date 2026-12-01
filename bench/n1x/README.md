@@ -5,8 +5,8 @@ The production recipe builds the ARM64 CUDA 13.5 server with `Dockerfile.n1x`. S
 ## Refreshing from upstream
 
 ```powershell
-git clone --branch n1x https://github.com/mycall/Infernix-dgx-spark-gb10.git
-cd Infernix-dgx-spark-gb10
+git clone --branch n1x https://github.com/mycall/Infernix-rtx-spark-n1x.git
+cd Infernix-rtx-spark-n1x
 git remote add upstream https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10.git
 git fetch upstream main
 git merge upstream/main
