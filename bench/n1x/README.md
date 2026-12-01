@@ -13,6 +13,13 @@ git merge upstream/main
 wslc build -f Dockerfile.n1x -t infernix:n1x .
 ```
 
+To refresh the CUDA base images and packages from the configured Ubuntu and NVIDIA repositories, run
+`wslc build --pull --no-cache -f Dockerfile.n1x -t infernix:n1x .`. Recreate the serving container
+to use the rebuilt image.
+
+Preview cleanup of the default persistent HC4 and FastQ containers, staged n-gram volumes, and
+`infernix:n1x` image with `.\tools\Clean-Wsl.ps1 -WhatIf`. Omit `-WhatIf` to remove them.
+
 Resolve any conflicting upstream changes on the branch and test before publishing. The first N1X branch base is `f65e1a77`. The November 22–23 measurements used `ad1f9f94` on an RTX Spark N1X.
 
 ## Preserved experiments
