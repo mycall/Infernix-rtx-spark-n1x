@@ -507,6 +507,51 @@ void inject_mix_bit_identity(Codec codec, cudaStream_t stream) {
     }
 }
 
+// hyper_connection_mix_split: a Q8 down of the rank rows and BF16 injection rows of their own (Unsloth's dynamic
+// quants: down Q8_0, inject the GGUF's plain values), against the oracle over both matrices' rows.
+void split_inject(cudaStream_t stream) {
+    Problem p = make_problem(false, Codec::Q8); // down: the rank rows only
+    auto rows = t::linear::make_bf16_weight(kS, kW, 521U);
+    randomize_bf16(rows, 621U);
+    const std::vector<float> rows_values = decode_bf16(rows);
+    Device rows_payload(rows.payload.size());
+    t::cuda_check(cudaMemcpy(rows_payload.p, rows.payload.data(), rows.payload.size(), cudaMemcpyHostToDevice),
+                  "inject rows");
+    const infernix::Weight rows_w = rows.device_weight(rows_payload.p);
+    std::vector<float> down       = p.down_values;
+    down.insert(down.end(), rows_values.begin(), rows_values.end());
+    const auto policy          = infernix::ops::LinearPolicy::A16Only;
+    const std::size_t capacity = infernix::ops::hyper_connection_mix_split_workspace_capacity_bytes(
+        p.down_w, rows_w, p.up_w, policy, policy, kS, kRank, 129);
+    infernix::WorkspaceArena ws(capacity);
+    const std::vector<double> norm = p.norm_values(false);
+    for (const int T : {1, 5, 16, 17, 97, 129}) {
+        const auto r = residual(T, 5000U + static_cast<std::uint32_t>(T));
+        Device rd(r.size() * 2), xd(static_cast<std::size_t>(kH) * T * 2), id(static_cast<std::size_t>(kS) * T * 4);
+        t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
+        const Tensor R(rd.p, DType::BF16, {kW, T});
+        const Tensor w(p.norm_device->p, DType::BF16, {kW});
+        Tensor x(xd.p, DType::BF16, {kH, T});
+        Tensor inj(id.p, DType::FP32, {kS, T});
+        infernix::ops::hyper_connection_mix_split(R, w, p.down_w, rows_w, p.up_w, policy, policy, kS, kRank, kEps, x,
+                                                  inj, ws, stream);
+        t::cuda_check(cudaStreamSynchronize(stream), "sync");
+        Result got;
+        got.x.resize(static_cast<std::size_t>(kH) * T);
+        got.inject.resize(static_cast<std::size_t>(kS) * T);
+        t::cuda_check(cudaMemcpy(got.x.data(), xd.p, got.x.size() * 2, cudaMemcpyDeviceToHost), "x");
+        t::cuda_check(cudaMemcpy(got.inject.data(), id.p, got.inject.size() * 4, cudaMemcpyDeviceToHost), "inject");
+        const std::string tag = "split inject T=" + std::to_string(T);
+        compare(got, oracle(r, norm, down, kRank + kS, p.up_values, T), false, true, tag);
+        check(ws.peak_used() <= capacity, tag + ": the workspace capacity covers it");
+        // Without injects the caller runs hyper_connection_mix over down alone, within the same workspace; past the
+        // fused route's 16 columns it takes the same composed steps, so the same x.
+        const Result plain = run(p, r, T, false, ws, stream);
+        if (T > 16) { check(plain.x == got.x, tag + ": x equals the composed mix over down alone"); }
+        check(ws.peak_used() <= capacity, tag + ": the workspace capacity covers the mix over down alone");
+    }
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(hyper_connection) {
@@ -610,6 +655,7 @@ INFERNIX_OP_TEST(hyper_connection) {
             }
         }
         inject_mix_bit_identity(Codec::Q4, stream);
+        split_inject(stream);
         up_collapse_bit_identity(Codec::Q8, stream);
         // Shapes that disagree are refused.
         {
@@ -626,6 +672,95 @@ INFERNIX_OP_TEST(hyper_connection) {
                                                   kEps, x, nullptr, ws, stream);
             } catch (const std::invalid_argument&) { threw = true; }
             check(threw, "a down projection with unused injection rows is refused");
+        }
+        // Qwen4-35B-A3B geometry (S = 4, H = 2048, rank = 256): fused Q8 route against FP64 oracle at T=1 and T=4.
+        {
+            constexpr int kH35B = 2048, kW35B = kS * kH35B, kRank35B = 256;
+            auto down = t::linear::make_q8_g32_fp16_weight(kRank35B, kW35B, 701U);
+            auto up   = t::linear::make_q8_g32_fp16_weight(kW35B, kRank35B, 709U);
+            randomize_q8(down, 719U);
+            randomize_q8(up, 727U);
+            const auto down_vals = decode_q8(down);
+            const auto up_vals   = decode_q8(up);
+            Device down_dev(down.payload.size()), up_dev(up.payload.size());
+            t::cuda_check(cudaMemcpy(down_dev.p, down.payload.data(), down.payload.size(), cudaMemcpyHostToDevice), "down35b");
+            t::cuda_check(cudaMemcpy(up_dev.p, up.payload.data(), up.payload.size(), cudaMemcpyHostToDevice), "up35b");
+            const auto down_w = down.device_weight(down_dev.p);
+            const auto up_w   = up.device_weight(up_dev.p);
+            std::uint32_t st  = 733U;
+            std::vector<float> norm32(kW35B);
+            std::vector<double> norm_d(kW35B);
+            for (int i = 0; i < kW35B; ++i) {
+                norm32[i] = 0.25F * uniform(st);
+                norm_d[i] = norm32[i];
+            }
+            Device norm_dev(norm32.size() * 4);
+            t::cuda_check(cudaMemcpy(norm_dev.p, norm32.data(), norm32.size() * 4, cudaMemcpyHostToDevice), "norm35b");
+            const std::size_t cap = infernix::ops::hyper_connection_mix_workspace_capacity_bytes(
+                down_w, up_w, infernix::ops::LinearPolicy::A16Only, kS, kRank35B, 4);
+            infernix::WorkspaceArena ws(std::max<std::size_t>(cap, 256));
+            for (const int T : {1, 4}) {
+                std::vector<std::uint16_t> res(static_cast<std::size_t>(kW35B) * T);
+                std::uint32_t rst = 743U + static_cast<std::uint32_t>(T);
+                for (auto& v : res) { v = t::f32_to_bf16(0.5F * uniform(rst)); }
+                Device rd(res.size() * 2), xd(static_cast<std::size_t>(kH35B) * T * 2);
+                t::cuda_check(cudaMemcpy(rd.p, res.data(), res.size() * 2, cudaMemcpyHostToDevice), "res35b");
+                const Tensor R(rd.p, DType::BF16, {kW35B, T});
+                const Tensor w(norm_dev.p, DType::FP32, {kW35B});
+                Tensor x(xd.p, DType::BF16, {kH35B, T});
+                infernix::ops::hyper_connection_mix(R, w, down_w, up_w, infernix::ops::LinearPolicy::A16Only,
+                                                    kS, kRank35B, kEps, x, nullptr, ws, stream);
+                t::cuda_check(cudaStreamSynchronize(stream), "hc35b");
+                std::vector<std::uint16_t> got_x(static_cast<std::size_t>(kH35B) * T);
+                t::cuda_check(cudaMemcpy(got_x.data(), xd.p, got_x.size() * 2, cudaMemcpyDeviceToHost), "x35b");
+                std::vector<double> ref_x(got_x.size());
+                for (int t_idx = 0; t_idx < T; ++t_idx) {
+                    const std::size_t rb = static_cast<std::size_t>(t_idx) * kW35B;
+                    std::vector<double> rn(kW35B);
+                    for (int s = 0; s < kS; ++s) {
+                        double ss = 0.0;
+                        for (int d = 0; d < kH35B; ++d) {
+                            const double v = t::bf16_to_f32(res[rb + s * kH35B + d]);
+                            ss += v * v;
+                        }
+                        const double inv = 1.0 / std::sqrt(ss / kH35B + kEps);
+                        for (int d = 0; d < kH35B; ++d) {
+                            const int idx = s * kH35B + d;
+                            rn[idx] = static_cast<double>(t::bf16_to_f32(res[rb + idx])) * inv * (1.0 + norm_d[idx]);
+                        }
+                    }
+                    std::vector<double> z(kRank35B);
+                    for (int r = 0; r < kRank35B; ++r) {
+                        double acc = 0.0;
+                        for (int c = 0; c < kW35B; ++c) { acc += down_vals[static_cast<std::size_t>(r) * kW35B + c] * rn[c]; }
+                        const double v = acc / static_cast<double>(kS);
+                        z[r]           = v / (1.0 + std::exp(-v));
+                    }
+                    std::vector<double> u(kW35B);
+                    for (int r = 0; r < kW35B; ++r) {
+                        double acc = 0.0;
+                        for (int c = 0; c < kRank35B; ++c) { acc += up_vals[static_cast<std::size_t>(r) * kRank35B + c] * z[c]; }
+                        u[r] = 1.0 / (1.0 + std::exp(-acc));
+                    }
+                    for (int d = 0; d < kH35B; ++d) {
+                        double sum = 0.0;
+                        for (int s = 0; s < kS; ++s) { sum += u[s * kH35B + d] * rn[s * kH35B + d]; }
+                        ref_x[static_cast<std::size_t>(t_idx) * kH35B + d] = sum / static_cast<double>(kS);
+                    }
+                }
+                double ref_ss = 0.0;
+                for (double v : ref_x) { ref_ss += v * v; }
+                const double rms = std::sqrt(ref_ss / static_cast<double>(ref_x.size()));
+                for (std::size_t i = 0; i < got_x.size(); ++i) {
+                    const double gx  = t::bf16_to_f32(got_x[i]);
+                    const double err = std::abs(gx - ref_x[i]);
+                    const double lim = std::ldexp(std::abs(ref_x[i]), -8) + std::ldexp(rms, -12);
+                    if (err > lim) {
+                        check(false, "H=2048 hyper_connection_mix T=" + std::to_string(T) + " exceeded oracle bound");
+                        break;
+                    }
+                }
+            }
         }
         cudaStreamDestroy(stream);
     } catch (const std::exception& error) {

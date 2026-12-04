@@ -146,6 +146,20 @@ public:
         return out;
     }
 
+    // Whether the parameters run as rows of one projection: GGUF blocks (of any parents and formats), or one native
+    // parent.
+    bool one_projection(std::initializer_list<WeightId> ids) const {
+        bool any = false, all = true;
+        for (const auto id : ids) {
+            for (const auto& part : model_.weight(id).view.parts) {
+                const bool g = is_ggml_matrix_layout(part.parent->geometry.layout);
+                any = any || g;
+                all = all && g;
+            }
+        }
+        return any ? all : one_parent(ids);
+    }
+
     bool one_parent(std::initializer_list<WeightId> ids) const {
         const void* parent = nullptr;
         for (const auto id : ids) {
@@ -178,7 +192,12 @@ public:
         HyperConnectionParameters out;
         out.norm    = tensor(w.norm);
         out.combine = w.inject.valid();
-        out.down    = out.combine ? linear({w.down, w.inject}) : linear({w.down});
+        if (out.combine && !one_projection({w.down, w.inject})) {
+            out.down   = linear({w.down});
+            out.inject = linear({w.inject});
+        } else {
+            out.down = out.combine ? linear({w.down, w.inject}) : linear({w.down});
+        }
         out.up      = linear({w.up});
         return out;
     }
@@ -363,10 +382,11 @@ Parameters::Parameters(const Model& source) : model(source) {
                               prepare.tensor(g.convolution),
                               prepare.tensor(g.norm),
                               prepare.linear({g.output})};
-            if (c.gdn.output_ggml_tiled) {
-                if (!gdn.output.is_ggml()) {
-                    throw std::invalid_argument("Qwen4Exp: a ggml-tiled GDN output projection must be GGUF blocks");
-                }
+            // GGUF block rows keep their columns in ggml's tiled value-head order and read their input through the
+            // permutation. Every native output projection of a GGUF import (Q8_0 in Unsloth's dynamic quants, or plain
+            // values) has its columns in Hugging Face order: the importer moves its whole 32-column blocks
+            // (tools/convert/qwen4_exp_gguf.py gdn_output).
+            if (c.gdn.output_ggml_tiled && gdn.output.is_ggml()) {
                 gdn.output.input_perm = static_cast<const std::int32_t*>(gdn_value_perm_.p);
                 gdn.output.perm_block = static_cast<std::int32_t>(c.gdn.value_head_dim);
             }
