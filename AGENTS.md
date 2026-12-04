@@ -4,6 +4,8 @@ These rules apply to the whole repository.
 
 ## Web research with local-bing
 
+** IMPORTANT: Do web searches as a consultant open questions and research, to inform all your work**
+
 On Windows, the `local-bing` MCP server provides web search through the installed
 `Microsoft.BingSearch` provider and the active proxy. Use `mcp__local_bing__web_search`
 with `query` for external references such as NVIDIA porting guides or upstream model cards.
