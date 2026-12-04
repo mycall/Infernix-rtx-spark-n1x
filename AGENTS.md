@@ -2,6 +2,18 @@
 
 These rules apply to the whole repository.
 
+## Web research with local-bing
+
+On Windows, the `local-bing` MCP server provides web search through the installed
+`Microsoft.BingSearch` provider and the active proxy. Use `mcp__local_bing__web_search`
+with `query` for external references such as NVIDIA porting guides or upstream model cards.
+Set `includePreview: true` to request ranked links when the provider offers an exact-query
+preview. Check `resultKind` and `warnings`. If the provider returns only suggestions,
+use them to refine the query. Open the source page to verify a claim before citing it.
+
+For connection issues, use `mcp__local_bing__bing_provider_status` to inspect the
+provider and proxy settings. Pass `probe: true` to test connectivity with a fixed query.
+
 ## Objective and scope
 
 Complete the user's explicit deliverable within the applicable product and external contracts.
