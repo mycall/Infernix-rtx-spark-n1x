@@ -195,9 +195,11 @@ struct DFlash2Config {
     AttentionConfig attention;
     std::uint32_t intermediate = 0;
     std::uint32_t window       = 0; // the sliding window and context ring capacity
+    bool causal                = false; // mask future columns of the temporary draft block
+    bool next_attention_input  = false; // target feature is the following layer's learned attention input
     float rms_norm_eps         = 0;
     float rope_theta           = 0; // full-head 1-D RoPE at absolute positions
-    std::vector<std::uint32_t> target_layer_ids; // the completed target layers whose stream means are the features
+    std::vector<std::uint32_t> target_layer_ids; // zero-based completed target layers
     std::uint32_t mask_token_id  = 0;
     std::uint32_t conv_kernel    = 0; // dynamic convolution taps
     std::uint32_t conv_group     = 0; // channels sharing one dynamic coefficient

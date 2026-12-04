@@ -120,6 +120,10 @@ INFERNIX_OP_TEST(rmsnorm_pack_tail) {
                 failures += run_case(width, batch, 1700U + width * 8 + batch);
         failures += run_case(3, 3, 1701U, true);
         failures += run_case(16, 8, 1708U, true);
+        g_rows = 2048;
+        for (int width : {2, 8, 16})
+            for (int batch : {1, 4, 8})
+                failures += run_case(width, batch, 3500U + width * 8 + batch, true);
         g_rows = 2560;
         for (int width = 2; width <= 16; ++width)
             for (int batch = 1; batch <= 8; ++batch)

@@ -51,6 +51,8 @@ constexpr auto make_launchers(std::index_sequence<I...>) {
 
 // The registered (H, C) pairs: Qwen3.8-27B's drafter (5120; 4096 and 17408),
 // Qwen3.8-Flash-Next's (2560; 4096 and 7680) and Qwen3.5-122B-A10B's (3072; 4096 and 9216).
+constexpr auto attention_2048 = make_launchers<2048, 2048>(std::make_index_sequence<11>{});
+constexpr auto mlp_2048       = make_launchers<2048, 6144>(std::make_index_sequence<11>{});
 constexpr auto attention_5120 = make_launchers<5120, 4096>(std::make_index_sequence<11>{});
 constexpr auto mlp_5120       = make_launchers<5120, 17408>(std::make_index_sequence<11>{});
 constexpr auto attention_2560 = make_launchers<2560, 4096>(std::make_index_sequence<11>{});
@@ -113,6 +115,8 @@ __global__ void finish_kernel(const __nv_bfloat16* projected, const __nv_bfloat1
 }
 
 const std::array<Launch, 11>& tiled_launchers(int rows, int input_rows) {
+    if (rows == 2048 && input_rows == 2048) return attention_2048;
+    if (rows == 2048 && input_rows == 6144) return mlp_2048;
     if (rows == 5120 && input_rows == 4096) return attention_5120;
     if (rows == 5120 && input_rows == 17408) return mlp_5120;
     if (rows == 2560 && input_rows == 4096) return attention_2560;
@@ -138,7 +142,9 @@ void finish(const Tensor& projected, const Tensor& base, const Tensor& delta, Te
 void finish_rows(const Tensor& projected, const Tensor& base, const Tensor& delta, Tensor& residual,
                  int width, int tokens, cudaStream_t stream) {
     const int rows = residual.ne[0];
-    if (rows == 5120) {
+    if (rows == 2048) {
+        finish<2048>(projected, base, delta, residual, width, tokens, stream);
+    } else if (rows == 5120) {
         finish<5120>(projected, base, delta, residual, width, tokens, stream);
     } else if (rows == 3072) {
         finish<3072>(projected, base, delta, residual, width, tokens, stream);

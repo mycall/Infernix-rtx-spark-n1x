@@ -225,18 +225,19 @@ void execute(Launch launch, Reset reset, bool graph) {
     cuda_check(cudaStreamDestroy(stream), "destroy stream");
 }
 
-int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
-                  bool graph = false, const ops::RopeScaling& scaling = {}, bool scaled_api = false) {
+int run_pair_case(int width, int batch, int first_position, std::uint32_t seed, bool graph = false,
+                  const ops::RopeScaling& scaling = {}, bool scaled_api = false,
+                  int query_heads = kQueryHeads, int key_heads = kKeyHeads) {
     const int tokens              = width * batch;
-    const std::size_t q_count     = static_cast<std::size_t>(kHeadDim) * kQueryHeads * tokens;
-    const std::size_t k_count     = static_cast<std::size_t>(kHeadDim) * kKeyHeads * tokens;
+    const std::size_t q_count     = static_cast<std::size_t>(kHeadDim) * query_heads * tokens;
+    const std::size_t k_count     = static_cast<std::size_t>(kHeadDim) * key_heads * tokens;
     const auto q                  = make_bf16_values(q_count, seed, -4.0F, 4.0F);
     const auto k                  = make_bf16_values(k_count, seed + 1U, -4.0F, 4.0F);
     const auto q_weight           = make_bf16_values(kHeadDim, seed + 2U, 0.25F, 1.75F);
     const auto k_weight           = make_bf16_values(kHeadDim, seed + 3U, 0.25F, 1.75F);
     const auto positions          = make_positions(tokens, first_position);
-    const OracleResult q_expected = fused_oracle(q, q_weight, positions, kQueryHeads, scaling);
-    const OracleResult k_expected = fused_oracle(k, k_weight, positions, kKeyHeads, scaling);
+    const OracleResult q_expected = fused_oracle(q, q_weight, positions, query_heads, scaling);
+    const OracleResult k_expected = fused_oracle(k, k_weight, positions, key_heads, scaling);
     const auto q_bits             = bf16_bits(q);
     const auto k_bits             = bf16_bits(k);
     const auto q_weight_bits      = bf16_bits(q_weight);
@@ -249,8 +250,8 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
     DeviceBuffer q_weight_device = to_device(q_weight_bits);
     DeviceBuffer k_weight_device = to_device(k_weight_bits);
     DeviceBuffer position_device = to_device(positions);
-    Tensor q_tensor(q_device.data(), DType::BF16, {kHeadDim, kQueryHeads, width, batch});
-    Tensor k_tensor(k_device.data(), DType::BF16, {kHeadDim, kKeyHeads, width, batch});
+    Tensor q_tensor(q_device.data(), DType::BF16, {kHeadDim, query_heads, width, batch});
+    Tensor k_tensor(k_device.data(), DType::BF16, {kHeadDim, key_heads, width, batch});
     Tensor q_weight_tensor(q_weight_device.p, DType::BF16, {kHeadDim});
     Tensor k_weight_tensor(k_weight_device.p, DType::BF16, {kHeadDim});
     Tensor position_tensor(position_device.p, DType::I32, {width, batch});
@@ -615,6 +616,8 @@ INFERNIX_OP_TEST(rmsnorm_rope) {
     failures += run_text_wide_case(24, 4, 16384, 0x5002U);
     failures += run_text_wide_case(32, 2, 8320, 0x5003U);
 
+    failures += run_pair_case(8, 4, 32764, 0x3500U, true, {}, true, 16, 2);
+    failures += run_pair_case(2, 1, 0, 0x3501U, false, {}, false, 16, 2);
     if (failures != 0) {
         std::cerr << "rmsnorm_rope failures=" << failures << '\n';
         return 1;

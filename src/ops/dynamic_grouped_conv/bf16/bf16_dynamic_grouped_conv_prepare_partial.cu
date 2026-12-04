@@ -112,6 +112,8 @@ void bf16_dynamic_grouped_conv_prepare_fused_sliced_launch(const Tensor& normali
     switch (normalized.ne[0]) {
     case 5120:
         return launch_hidden_sliced<5120>(normalized, base, projection, prepared, finish, stream);
+    case 2048:
+        return launch_hidden_sliced<2048>(normalized, base, projection, prepared, finish, stream);
     case 2560:
         return launch_hidden_sliced<2560>(normalized, base, projection, prepared, finish, stream);
     case 3072:

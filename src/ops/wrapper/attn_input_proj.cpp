@@ -337,9 +337,10 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight,
 
 void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tensor& q, Tensor& k,
                      Tensor& v, cudaStream_t stream) {
-    constexpr std::int32_t kQRows  = 4096;
-    constexpr std::int32_t kKvRows = 1024;
-    constexpr std::int32_t kRows   = 6144;
+    const bool qwen4_35b           = x.ne[0] == 2048 && query_key_value_weight.n == 2560;
+    const int kQRows               = qwen4_35b ? 2048 : 4096;
+    const int kKvRows              = qwen4_35b ? 256 : 1024;
+    const int kRows                = kQRows + 2 * kKvRows;
     const std::int32_t hidden      = x.ne[0];
     const std::int32_t cols        = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }

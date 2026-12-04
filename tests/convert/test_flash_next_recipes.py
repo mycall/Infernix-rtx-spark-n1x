@@ -11,6 +11,7 @@ from tools.convert.methods import cast_direct, grouped_absmax, grouped_mse, impo
 from tools.convert.model import Model, Parameter
 from tools.convert.official_recipes import (
     qwen3_8_flash_next_dflash2,
+    qwen4_35b_a3b_dflash2,
     qwen3_8_flash_next_fp8,
     qwen3_8_flash_next_nvfp4,
     qwen3_8_flash_next_nvfp4_dense8,
@@ -18,6 +19,7 @@ from tools.convert.official_recipes import (
 )
 from tools.convert.expert_banks import ExpertBankSource, import_expert_bank
 from tools.convert.qwen4_exp import Fp8ExpertBankSource, import_fp8_expert_bank
+from tools.convert.qwen3_5 import draft_config
 from tools.convert.recipe import Recipe
 from tools.convert.sources.logical import array_source
 
@@ -368,10 +370,15 @@ def _companion(external_uses=TARGET_HEADS) -> Model:
     return model
 
 
-def test_dflash2_companion_takes_the_official_27b_drafter_quantization() -> None:
+@pytest.mark.parametrize("causal", [False, True])
+def test_dflash2_companion_takes_the_official_27b_drafter_quantization(causal) -> None:
     model = _companion()
+    if causal:
+        model.target.update(hidden_size=2048, num_hidden_layers=40)
+        model.components["dflash2"]["config"]["is_causal"] = True
     recipe = Recipe(model)
-    qwen3_8_flash_next_dflash2(model, recipe, {})
+    convert = qwen4_35b_a3b_dflash2 if causal else qwen3_8_flash_next_dflash2
+    convert(model, recipe, {})
     for name in D2_Q8:
         chosen = _only(recipe.selections, name)
         assert (chosen.format, chosen.method) == (Q8, grouped_absmax), name
@@ -397,3 +404,21 @@ def test_dflash2_companion_recipe_refuses_other_models() -> None:
     # An external Use names a parameter of the target, never one of the companion's own.
     with pytest.raises(ValueError, match="external Use"):
         Recipe(_companion(external_uses=(("dflash2/feature_projection", "dflash2/final_hidden"),)))
+
+
+def test_causal_dflash2_uses_target_depth_for_nullable_specforge_metadata() -> None:
+    target = {"architectures": ["Qwen4ExpForCausalLM"], "hidden_size": 2048, "num_hidden_layers": 40, "vocab_size": 248320}
+    source = {
+        "is_causal": True, "num_target_layers": None, "num_hidden_layers": 5, "intermediate_size": 6144,
+        "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128, "max_position_embeddings": 1048576,
+        "layer_types": ["sliding_attention"] * 5, "sliding_window": 2048,
+        "dflash_config": {"target_layer_ids": [19, 23, 27, 31, 35], "mask_token_id": 248077,
+                          "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16},
+    }
+    config = draft_config(source, target, "dflash2")
+    assert config["is_causal"] is True
+    assert config["dflash_config"]["target_layer_ids"] == [19, 23, 27, 31, 35]
+    with pytest.raises(ValueError, match="num_target_layers"):
+        draft_config({**source, "num_target_layers": 48}, target, "dflash2")
+    with pytest.raises(ValueError, match="causal draft attention"):
+        draft_config(source, {**target, "architectures": ["Qwen3_5ForCausalLM"]}, "dflash2")

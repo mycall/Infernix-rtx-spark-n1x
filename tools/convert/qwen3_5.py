@@ -228,14 +228,25 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
     _fixed(raw, "model_type", "qwen3", backend)
     _fixed(raw, "hidden_act", "silu", backend)
     _fixed(raw, "attention_bias", False, backend)
-    _fixed(raw, "is_causal", False, backend)
+    causal = raw.get("is_causal", False)
+    if type(causal) is not bool:
+        raise ValueError(f"{backend}.is_causal must be boolean")
+    if causal and (backend != "dflash2" or target["architectures"] != ["Qwen4ExpForCausalLM"]):
+        raise ValueError(f"{backend}: causal draft attention requires a Qwen4Exp DFlash2 companion")
     for key, value in (
         ("hidden_size", target["hidden_size"]),
         ("vocab_size", target["vocab_size"]),
-        ("num_target_layers", target["num_hidden_layers"]),
     ):
         _fixed(raw, key, value, backend)
     result = {"architectures": [architecture], "model_type": "qwen3"}
+    # SGLang's causal DFlash2 export leaves the target depth null, but supplies explicit taps.
+    if not causal or raw.get("num_target_layers") is not None:
+        _fixed(raw, "num_target_layers", target["num_hidden_layers"], backend)
+    if causal:
+        result["is_causal"] = True
+        _fixed(raw, "use_gemma_norm", False, backend)
+        _fixed(raw, "draft_vocab_size", target["vocab_size"], backend)
+        _fixed(raw, "has_embed_tokens", False, backend)
     for key in (
         "intermediate_size",
         "num_attention_heads",
@@ -285,6 +296,12 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
             raw.get("sliding_window"), backend + ".sliding_window"
         )
     draft = raw.get("dflash_config", {})
+    if causal:
+        _fixed(draft, "attention_mode", "gqa", backend)
+        _fixed(draft, "attention_sink_bias", False, backend)
+        _fixed(draft, "attention_value_scale", None, backend)
+        _fixed(rope, "partial_rotary_factor", 1.0, backend)
+        _fixed(rope, "use_fope", False, backend)
     taps = draft.get("target_layer_ids")
     if (
         not isinstance(taps, list)

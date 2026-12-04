@@ -16,7 +16,8 @@ struct Plan {
 // {4096, 7680} (Qwen3.8-Flash-Next), H = 3072 with C in {4096, 9216} (Qwen3.5-122B-A10B), and
 // H = 2304 with C in {4096, 6912} (Inkling 2 Mini).
 bool registered(int hidden, int input_rows) {
-    return (hidden == 5120 && (input_rows == 4096 || input_rows == 17408)) ||
+    return (hidden == 2048 && (input_rows == 2048 || input_rows == 6144)) ||
+           (hidden == 5120 && (input_rows == 4096 || input_rows == 17408)) ||
            (hidden == 2560 && (input_rows == 4096 || input_rows == 7680)) ||
            (hidden == 3072 && (input_rows == 4096 || input_rows == 9216)) ||
            (hidden == 2304 && (input_rows == 4096 || input_rows == 6912));
@@ -30,7 +31,8 @@ bool registered(int hidden, int input_rows) {
 Plan resolve_plan(int hidden, int input_rows, int width, int batch) {
     if (!registered(hidden, input_rows))
         throw std::invalid_argument(
-            "linear dynamic grouped conv add: (H, C) must be (5120, 4096|17408), (2560, 4096|7680), (3072, 4096|9216) "
+            "linear dynamic grouped conv add: (H, C) must be (2048, 2048|6144), (5120, "
+            "4096|17408), (2560, 4096|7680), (3072, 4096|9216) "
             "or (2304, 4096|6912)");
     if (width < 2 || width > 16 || batch < 1 || batch > 8)
         throw std::invalid_argument("linear dynamic grouped conv add: invalid W/B profile");

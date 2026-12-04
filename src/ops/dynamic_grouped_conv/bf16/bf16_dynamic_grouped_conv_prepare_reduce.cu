@@ -193,6 +193,8 @@ void bf16_dynamic_grouped_conv_prepare_fused_tma_launch(const Tensor& normalized
     switch (normalized.ne[0]) {
     case 5120:
         return launch_hidden_tma<5120>(normalized, base, projection, prepared, finish, stream);
+    case 2048:
+        return launch_hidden_tma<2048>(normalized, base, projection, prepared, finish, stream);
     case 2560:
         return launch_hidden_tma<2560>(normalized, base, projection, prepared, finish, stream);
     case 3072:

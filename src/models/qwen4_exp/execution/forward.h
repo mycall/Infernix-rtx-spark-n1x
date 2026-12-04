@@ -214,8 +214,7 @@ struct ForwardBatch {
     const ScreenedCompactOut* screened_compact = nullptr;
     Tensor residual_out;                   // when set: BF16 [S*H, T] copy of the final residual
     // DFlash2 target features (docs/maintainer/dflash.md): when set, BF16 [taps * H, n] receives,
-    // for the call's last n columns, the stream mean of each tapped layer's completed residual
-    // (tap i at rows [i * H, (i + 1) * H)). n <= T.
+    // for the call's last n columns, each tap's specified hidden feature at rows [i * H, (i + 1) * H).
     Tensor draft_features;
     const MtpChunk* mtp_chunk = nullptr;   // when set: the chunk's MTP cells (one sequence)
     // Prefix-cache copies of the call's lane in flight (a restore into it, a copy-out of it): each
@@ -330,10 +329,9 @@ public:
     void layer_moe(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xm, const Tensor& inject,
                    Tensor& residual, std::int32_t route_columns);
     void finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits);
-    // DFlash2: when `layer` is one of the drafter's target layers, the stream mean of its completed
-    // residual columns (BF16 [S*H, n]) into that tap's rows of `features` (BF16 [taps * H, n], any
-    // column pitch); layer() applies it to ForwardBatch::draft_features, a layer walk to its spans.
-    void capture_draft_features(std::uint32_t layer, const Tensor& residual, const Tensor& features);
+    // Write the final features.ne[1] source columns to this tap's feature rows. The source is the
+    // completed residual for stream-mean drafters or the following mixer's input for RadixArk.
+    void capture_draft_features(std::uint32_t layer, const Tensor& source, const Tensor& features);
     // Workspace of one layer_moe call over `columns` columns, with the W4A16 experts' wide route
     // `wide_a16` (the expert-a4-residual layout is larger: Forward::moe carves it when selected).
     [[nodiscard]] static std::size_t moe_workspace_bytes(const TextConfig& config, std::int32_t columns,
@@ -461,7 +459,8 @@ private:
     // The selected fast paths (program/fast_paths.h); all off on the exact route.
     ForwardFastPaths fast_;
     ops::PreparedRope rope_; // the text rotation (YaRN-scaled when the factor is above 1)
-    std::vector<std::uint32_t> draft_taps_; // the DFlash2 drafter's target layers (empty without it)
+    std::vector<std::uint32_t> draft_taps_; // layers at which the DFlash2 features are read
+    bool draft_next_input_ = false;
     // INFERNIX_TMP_ACTIVATION_SCAN (activation_scan.h): null when off; the layer mixer() last entered.
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;

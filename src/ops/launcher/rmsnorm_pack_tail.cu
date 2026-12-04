@@ -23,7 +23,9 @@ void launch(const Tensor& input, const Tensor& weight, Tensor& output, cudaStrea
 
 void rmsnorm_pack_tail_launch(const Tensor& input, const Tensor& weight, Tensor& output,
                               cudaStream_t stream) {
-    if (input.ne[0] == 5120) {
+    if (input.ne[0] == 2048) {
+        launch<2048, 256>(input, weight, output, stream);
+    } else if (input.ne[0] == 5120) {
         launch<5120, 512>(input, weight, output, stream);
     } else if (input.ne[0] == 3072) {
         launch<3072, 384>(input, weight, output, stream);

@@ -11,9 +11,9 @@ namespace infernix::ops {
  * them into one dense matrix.
  *
  * @details `input` is contiguous BF16 `[H,W,B]`, `weight` is contiguous BF16 `[H]`, and
- * `output` is contiguous BF16 `[H,(W-1)B]`, for H = 5120 (Qwen3.8-27B's DFlash2) or 2560
- * (Qwen3.8-Flash-Next's), `W` in `[2,16]` and `B` in `[1,8]`. Dimension
- * zero is stored fastest. For `b in [0,B)` and `i in [1,W-1]`, the ideal result is
+ * `output` is contiguous BF16 `[H,(W-1)B]`, for H in {2048,2304,2560,3072,5120}, `W` in `[2,16]`
+ * and `B` in `[1,8]`. Dimension zero is stored fastest. For `b in [0,B)` and `i in [1,W-1]`, the
+ * ideal result is
  *
  * @f[
  *   s_{i,b} = \sum_{d=0}^{H-1} \mathrm{FP32}(input_{d,i,b})^2,
