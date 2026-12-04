@@ -1891,10 +1891,31 @@ public:
         return out;
     }
 
+    // A draft as the host stages it into the verify call, whatever drafted it (DSpark's Markov steps, the DFlash2
+    // companion's selector, one row or several): an id outside the vocabulary (a non-finite drafter state) would make the
+    // verify call's embedding gather read outside its table, and nothing downstream checks it. It becomes token 0 with
+    // confidence 0, and callers truncate the verifiable prefix before any clamped token so device-side DFlash2 sparse
+    // verification never sees an out-of-vocabulary id either; verification decides what any draft is worth, so the
+    // output does not change.
+    [[nodiscard]] bool stage_draft(TokenId& token, float& probability) const noexcept {
+        if (token < 0 || token >= vocab_) {
+            token       = 0;
+            probability = 0.0F;
+            return true;
+        }
+        return false;
+    }
+
     void release_all() noexcept {
         for (std::uint32_t i = 0; i < lanes_.size(); ++i) { release(i); }
         binding_.reset();
         pending_.reset();
+        // A drafted round a failure left pending: the next commit would take its drafted branch (the failed round's
+        // tokens and frontier, and DFlash2's commit graph over its columns) for a new request's batch.
+        pending_draft_ = {};
+        // An open pause the failure kept poll_context from collecting: has_context_transaction() would stay true and
+        // every later binding throw (Flash-Next resets its own in both recovery paths).
+        pause_.reset();
     }
 
     bool recover() noexcept {
@@ -2770,7 +2791,9 @@ private:
             p.capture = id;
             p.captures.push_back(id);
             p.frontiers.push_back(F);
-            p.deepest_capture = std::max(p.deepest_capture, F);
+            // cache_created_prompt_tokens counts the prompt a later request can resume from: a pause's endpoint past
+            // the prompt is keyed for its own resume only (pause_keys), so it makes none of the prompt reusable.
+            if (!resume_point || F <= lane.prompt_tokens) { p.deepest_capture = std::max(p.deepest_capture, F); }
         }
     }
 
@@ -3124,12 +3147,16 @@ private:
         }
         std::array<TokenId, ops::inkling2::kMarkovSteps> drafts{};
         std::array<float, ops::inkling2::kMarkovSteps> probabilities{};
+        std::int32_t valid_prefix = steps;
         for (std::int32_t i = 0; i < steps; ++i) {
             drafts[static_cast<std::size_t>(i)]        = dflash2_ ? dflash2_->host_tokens()[i] : drafter_->host_tokens()[i];
             probabilities[static_cast<std::size_t>(i)] =
                 dflash2_ ? dflash2_->host_probabilities()[i] : drafter_->host_probabilities()[i];
+            if (stage_draft(drafts[static_cast<std::size_t>(i)], probabilities[static_cast<std::size_t>(i)])) {
+                valid_prefix = std::min(valid_prefix, i);
+            }
         }
-        std::int32_t limit = steps;
+        std::int32_t limit = valid_prefix;
         if (o_.draft_min_p > 0.0F) {
             std::int32_t keep = 0;
             while (keep < limit && probabilities[static_cast<std::size_t>(keep)] >= o_.draft_min_p) { ++keep; }
@@ -3583,13 +3610,18 @@ private:
         // Each row's drafts and confidences (draft row b is the call's b-th row).
         std::array<std::array<TokenId, ik::kMarkovSteps>, kMaximumConcurrency> drafts{};
         std::array<std::array<float, ik::kMarkovSteps>, kMaximumConcurrency> probabilities{};
+        std::array<std::int32_t, kMaximumConcurrency> valid_prefix{};
         for (std::size_t b = 0; b < n; ++b) {
-            const auto row = static_cast<std::int32_t>(b);
+            const auto row  = static_cast<std::int32_t>(b);
+            valid_prefix[b] = steps;
             for (std::int32_t i = 0; i < steps; ++i) {
                 drafts[b][static_cast<std::size_t>(i)] =
                     dflash2_ ? dflash2_->host_tokens(row)[i] : drafter_->host_tokens(row)[i];
                 probabilities[b][static_cast<std::size_t>(i)] =
                     dflash2_ ? dflash2_->host_probabilities(row)[i] : drafter_->host_probabilities(row)[i];
+                if (stage_draft(drafts[b][static_cast<std::size_t>(i)], probabilities[b][static_cast<std::size_t>(i)])) {
+                    valid_prefix[b] = std::min(valid_prefix[b], i);
+                }
             }
         }
         // The round's columns, n (K + 1), and each row's share of its n x K drafts (a fixed --draft-tokens: K = all it
@@ -3606,10 +3638,12 @@ private:
         std::int32_t max_row_limit   = 0;
         std::int32_t total_row_limit = 0;
         for (std::size_t b = 0; b < n; ++b) {
-            std::int32_t keep = steps;
+            std::int32_t keep = valid_prefix[b];
             if (o_.draft_min_p > 0.0F) {
                 keep = 0;
-                while (keep < steps && probabilities[b][static_cast<std::size_t>(keep)] >= o_.draft_min_p) { ++keep; }
+                while (keep < valid_prefix[b] && probabilities[b][static_cast<std::size_t>(keep)] >= o_.draft_min_p) {
+                    ++keep;
+                }
             }
             row_limit[b]    = keep;
             max_row_limit   = std::max(max_row_limit, keep);
@@ -3870,6 +3904,9 @@ private:
                         break;
                     }
                 }
+                if (failure == runtime::PendingRowFailure::None && runtime::testing::take_nonfinite_fault()) {
+                    failure = runtime::PendingRowFailure::NonFiniteLogits;
+                }
             }
             const std::int32_t kept = std::min(a, licensed - 1);
             if (failure == runtime::PendingRowFailure::None && (dead[r] & ((std::uint64_t{2} << kept) - 1U)) != 0) {
@@ -4098,7 +4135,6 @@ private:
     void run_sparse_accept(std::int32_t k, bool block_ver) { run_sparse_accept_row(0, 0, 0, k, block_ver); }
 
     void finish_sparse_verify(std::int32_t columns) {
-        (void)columns;
         const auto wait = Clock::now();
         CUDA_CHECK(cudaStreamSynchronize(device_.stream));
         wait_ns_ += elapsed_ns(wait);
@@ -4106,8 +4142,10 @@ private:
         if (unpackable_.p != nullptr) {
             CUDA_CHECK(cudaMemcpy(unpackable_seen_.data(), unpackable_.p, 4 * kMaximumConcurrency, cudaMemcpyDeviceToHost));
         }
-        const bool nonfinite = nonfinite_[0] != 0 || runtime::testing::take_nonfinite_fault();
-        failures_[0]         = nonfinite ? runtime::PendingRowFailure::NonFiniteLogits : runtime::PendingRowFailure::None;
+        if (columns > 0) {
+            const bool nonfinite = nonfinite_[0] != 0 || runtime::testing::take_nonfinite_fault();
+            failures_[0]         = nonfinite ? runtime::PendingRowFailure::NonFiniteLogits : runtime::PendingRowFailure::None;
+        }
     }
 
     DecodeGraphExecutable& sparse_verify_graph(std::uint32_t lane, std::int32_t k, bool block_ver) {
