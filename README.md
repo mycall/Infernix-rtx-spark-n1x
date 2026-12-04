@@ -72,6 +72,8 @@ build-win-arm64\apps\infernix-serve.exe "%MODEL_DIR%\Qwen3.8-Flash-Next-NVIDIA-F
   --tolerant-tool-calls --default-max-tokens 32768 --ram-free-mib 2048 --host 127.0.0.1 --port 18002
 ```
 
+PowerShell 7 users can launch the same profile with `.\tools\run_native_fastq.ps1` after setting the dependency PATH above. Use `-Executable` for an alternate native build and `-ModelId` to select the public alias.
+
 ### Build
 
 ```bash
