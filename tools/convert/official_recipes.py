@@ -795,19 +795,6 @@ def qwen3_8_flash_next_dflash2(model, recipe, sources):
     _optional(model, recipe)
 
 
-def qwen4_35b_a3b_dflash2(model, recipe, sources):
-    """RadixArk causal DFlash2, using Q8 projections and BF16 selector and convolutions."""
-    if (
-        set(model.components) != {"dflash2"}
-        or model.config.get("architectures") != ["Qwen4ExpForCausalLM"]
-        or model.config.get("hidden_size") != 2048
-        or model.config.get("num_hidden_layers") != 40
-        or not model.components["dflash2"]["config"].get("is_causal")
-    ):
-        raise ValueError("this recipe requires a causal Qwen4-35B-A3B DFlash2 companion")
-    _optional(model, recipe)
-
-
 def qwen3_8_flash_next_nvfp4_w4dense(model, recipe, sources):
     """Recipe B plus a W4 dense tier: the four dense packed-projection families that dominate
     single-stream decode weight traffic (GDN ``q/k/v/z`` and ``out_proj``, the QSA input group and
@@ -947,6 +934,5 @@ RECIPES = {
     "qwen3_8_flash_next_fp4_local": qwen3_8_flash_next_fp4_local,
     "qwen3_8_flash_next_gsq_rco_iq3s": qwen3_8_flash_next_gsq_rco_iq3s,
     "qwen3_8_flash_next_dflash2": qwen3_8_flash_next_dflash2,
-    "qwen4_35b_a3b_dflash2": qwen4_35b_a3b_dflash2,
     "qwen3_8_flash_next_nvfp4_w4dense": qwen3_8_flash_next_nvfp4_w4dense,
 }

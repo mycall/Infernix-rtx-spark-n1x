@@ -3,7 +3,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer [INFERNIX_QWEN4_NGRAM=out.ninfer.ngram]
 //   infernix_qwen4_exp_forward_real_test TOKENS [--kv KV] [--logits OUT.bin] [--residuals OUT.bin]
-//       [--routes OUT.bin] [--blocks OUT.bin] [--next-input-taps DFLASH2_COMPANION]
+//       [--routes OUT.bin] [--blocks OUT.bin]
 //   infernix_qwen4_exp_forward_real_test TOKENS --dump-logits OUT.bin [--chunk N] [--kv KV]
 //       [--dump-from P] [TOKENS --dump-logits OUT.bin [--chunk N] [--kv KV] [--dump-from P]]...
 //   infernix_qwen4_exp_forward_real_test TOKENS --cpu-columns [--kv KV]
@@ -818,7 +818,6 @@ int main(int argc, char** argv) {
         bool cpu_columns    = false;
         bool decode_widths  = false;
         bool screened_heads = false;
-        bool next_input_taps = false;
     };
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
@@ -877,10 +876,6 @@ int main(int argc, char** argv) {
                 job.routes_path = value;
             } else if (arg == "--blocks") {
                 job.blocks_path = value;
-            } else if (arg == "--next-input-taps") {
-                job.next_input_taps = true;
-                load.speculative = SpeculativeBackend::DFlash2;
-                load.draft_model = value;
             } else if (arg == "--dump-logits") {
                 job.dump_path = value;
             } else if (arg == "--chunk") {
@@ -1043,37 +1038,9 @@ int main(int argc, char** argv) {
             }
         }
         q4::execution::ForwardTap tap{&residual_taps, &route_taps, &io_taps[0], &io_taps[1], &io_taps[2], &io_taps[3]};
-        DeviceBuffer draft_features;
-        if (job.next_input_taps) {
-            const auto& draft = model->config().dflash2.value();
-            if (!draft.next_attention_input) { throw std::invalid_argument("the companion must take next-layer inputs"); }
-            const auto width = static_cast<std::int32_t>(draft.feature_width(H));
-            draft_features = DeviceBuffer(2ULL * width * (n - 1));
-            full.batch.draft_features = Tensor(draft_features.p, DType::BF16, {width, n - 1});
-        }
         t0 = std::chrono::steady_clock::now();
         run_call(harness, device, full.batch, full_logits, &tap);
         device.synchronize();
-        if (job.next_input_taps) {
-            const auto& ids = model->config().dflash2->target_layer_ids;
-            std::vector<std::uint16_t> got(static_cast<std::size_t>(full.batch.draft_features.numel()));
-            draft_features.copy_to_host(got.data(), got.size() * sizeof(got[0]));
-            std::vector<std::uint16_t> expected(static_cast<std::size_t>(H) * (n - 1));
-            for (std::size_t i = 0; i < ids.size(); ++i) {
-                // The mixer trace holds full columns. Drop the first token; the drafter requested the tail.
-                taps.copy_to_host(expected.data(), expected.size() * sizeof(expected[0]),
-                                  io_offset + 4 * (ids[i] + 1) * io_bytes + 2ULL * H);
-                for (std::int32_t t = 0; t < n - 1; ++t) {
-                    const auto src = expected.begin() + static_cast<std::size_t>(t) * H;
-                    const auto dst = got.begin() + (t * ids.size() + i) * H;
-                    if (!std::equal(src, src + H, dst)) {
-                        throw std::runtime_error("DFlash2 tap mismatch at target layer " + std::to_string(ids[i]) +
-                                                 ", prompt column " + std::to_string(t + 1));
-                    }
-                }
-            }
-            std::printf("DFlash2 next-layer inputs match every BF16 value of %zu taps x %d columns\n", ids.size(), n - 1);
-        }
         const auto dump = [&](const std::string& path, std::size_t offset, std::size_t bytes) {
             if (path.empty()) { return; }
             std::vector<std::byte> host(bytes);

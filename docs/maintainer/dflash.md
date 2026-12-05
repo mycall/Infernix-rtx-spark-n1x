@@ -316,21 +316,6 @@ together with target state and continuation metadata. Their coverage must agree.
 shared with the [hybrid prefix cache](hybrid-prefix-cache-spec.md),
 [resource scheduling](resource-scheduling-and-context-cache.md) and [ReplaySSM](replayssm-gdn.md).
 
-## Qwen4-35B-A3B
-
-The RadixArk companion drafts a block of eight positions with five causal GQA layers.
-Each layer has 16 query heads, two KV heads, head dimension 128 and a 2,048-token sliding
-window. A draft row can see itself and earlier rows in that window. The hidden width is
-2,048 and the MLP intermediate width is 6,144. See the
-[checkpoint configuration](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/blob/main/config.json).
-
-For each target tap (19, 23, 27, 31 and 35), the companion consumes the learned
-hyper-connection mix that feeds the *next* layer's attention. The five 2,048-element
-features concatenate in tap order. Companion metadata selects this feature and the
-causal mask for both prompt processing and generation. See the
-[reference target implementation](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen4_exp.py#L1968-L1984)
-and the [companion conversion guide](../weight-conversion.md).
-
 ## Qwen3.8-Flash-Next
 
 The Flash-Next drafter ([incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2))

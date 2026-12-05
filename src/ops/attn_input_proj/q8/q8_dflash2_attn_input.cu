@@ -34,10 +34,7 @@ using Launch = void (*)(const Tensor&, const Weight&, Tensor&, Tensor&, Tensor&,
 template <int Hidden, int Columns, bool Exact>
 void launch_small(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, Tensor& v,
                   cudaStream_t stream) {
-    constexpr int QueryRows = Hidden == 2048 ? 2048 : kQueryRows;
-    constexpr int KVRows    = Hidden == 2048 ? 256 : kKvRows;
-    using Segments          = LinearBf16SegmentedOutput<QueryRows, KVRows, KVRows>;
-    using Geometry          = Q8LinearGeometry<QueryRows + 2 * KVRows, Hidden>;
+    using Geometry         = Q8LinearGeometry<6144, Hidden>;
     constexpr int Capacity = (Columns + 7) / 8 * 8;
     // K warps take 64-wide slices: 8 where H divides into 512s, else 4 (Inkling 2 Mini's 2304).
     constexpr int Most     = Hidden % 512 == 0 ? 8 : 4;
@@ -46,12 +43,12 @@ void launch_small(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, T
     constexpr auto Scales  = Columns <= 4 || (Columns > 8 && Columns <= 16) ? Q8ScaleAccess::Direct
                                                                             : Q8ScaleAccess::Shared;
     using Schedule         = Q8A16SlicedKMmaSchedule<Capacity, Warps, 1, 2, Scales>;
-    static_assert((QueryRows % Schedule::kBlockRows) == 0);
-    static_assert((KVRows % Schedule::kBlockRows) == 0);
+    static_assert((kQueryRows % Schedule::kBlockRows) == 0);
+    static_assert((kKvRows % Schedule::kBlockRows) == 0);
     static_assert((Geometry::kInputRows % Schedule::kBlockK) == 0);
 
-    const Segments output{static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
-                          static_cast<__nv_bfloat16*>(v.data)};
+    const Output output{static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+                        static_cast<__nv_bfloat16*>(v.data)};
     launch_q8_a16_sliced_k_mma<
         typename Schedule::template with_problem<Geometry::kInputRows, Columns, Exact>,
         Q8SlicedKIdentityRows>(q8_linear_operands(x, weight), output, LinearIdentityEpilogue{},
@@ -84,17 +81,10 @@ void small_t(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, Tensor
 template <class Schedule>
 void launch_mma(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, Tensor& v,
                 cudaStream_t stream) {
-    const auto project = [&]<class Segments>() {
-        const Segments output{static_cast<__nv_bfloat16*>(q.data),
-                              static_cast<__nv_bfloat16*>(k.data),
-                              static_cast<__nv_bfloat16*>(v.data)};
-        launch_q8_a16_mma<Schedule>(q8_linear_operands(x, weight), output, LinearIdentityEpilogue{},
-                                    stream);
-    };
-    if (q.ne[0] == 2048)
-        project.template operator()<LinearBf16SegmentedOutput<2048, 256, 256>>();
-    else
-        project.template operator()<Output>();
+    const Output output{static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+                        static_cast<__nv_bfloat16*>(v.data)};
+    launch_q8_a16_mma<Schedule>(q8_linear_operands(x, weight), output, LinearIdentityEpilogue{},
+                                stream);
 }
 
 } // namespace
@@ -105,8 +95,6 @@ void q8_dflash2_attn_input_small_t_launch(const Tensor& x, const Weight& weight,
         throw std::invalid_argument("Q8 DFlash2 attention input small-T: unsupported T");
     }
     switch (x.ne[0]) {
-    case 2048:
-        return small_t<2048>(x, weight, q, k, v, stream);
     case 5120:
         return small_t<5120>(x, weight, q, k, v, stream);
     case 2560:

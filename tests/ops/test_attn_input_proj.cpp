@@ -632,8 +632,7 @@ int run_q8_target() {
 
 int run_q8_qkv_case(DevicePackedWeight& parent, std::int32_t hidden, const char* profile,
                     std::int32_t tokens, bool graph_replay = false, int sample_rows = 7) {
-    const bool narrow = parent.view().n == 2560;
-    const int kQRows = narrow ? 2048 : 4096, kKvRows = narrow ? 256 : 1024;
+    constexpr int kQRows = 4096, kKvRows = 1024;
     std::vector<float> activation  = make_bf16_activation(hidden, tokens, 301U + tokens);
     auto activation_bits           = bf16_bits(activation);
     DeviceBuffer device_activation = to_device(activation_bits);
@@ -644,8 +643,8 @@ int run_q8_qkv_case(DevicePackedWeight& parent, std::int32_t hidden, const char*
     if (graph_replay) context.emplace();
     const cudaStream_t stream = context ? context->stream : nullptr;
     const auto physical       = physical_parent(parent.view());
-    const auto qw = rows(physical, 0, kQRows), kw = rows(physical, kQRows, kKvRows);
-    const auto vw       = rows(physical, kQRows + kKvRows, kKvRows);
+    const auto qw = rows(physical, 0, 4096), kw = rows(physical, 4096, 1024);
+    const auto vw       = rows(physical, 5120, 1024);
     const auto prepared = ops::prepare_attn_input_proj_weights({qw}, {kw}, {vw});
     const auto launch   = [&] { ops::attn_input_proj(x, prepared.weight, q, k, v, stream); };
     DecodeGraphDefinition definition;
@@ -708,9 +707,9 @@ int run_q8_companion() {
 // Qwen3.8-27B's drafter (H 5120), Qwen3.8-Flash-Next's (H 2560) and Qwen3.5-122B-A10B's (H 3072).
 int run_q8_dflash2() {
     int failures = 0;
-    for (const int hidden : {2048, 5120, 2560, 3072}) {
-        DevicePackedWeight parent(quantized_weight::make_patterned_weight(
-            QType::Q8_G32_FP16, hidden == 2048 ? 2560 : 6144, hidden, 313U));
+    for (const int hidden : {5120, 2560, 3072}) {
+        DevicePackedWeight parent(
+            quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 6144, hidden, 313U));
         const std::string label = "DFlash2 H=" + std::to_string(hidden);
         for (int tokens = 1; tokens <= 128; ++tokens)
             failures += run_q8_qkv_case(parent, hidden, label.c_str(), tokens);

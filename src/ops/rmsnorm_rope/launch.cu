@@ -13,22 +13,14 @@ template <bool Pair, class Coefficients = NativeRopeCoefficients>
 void launch_fixed(const Tensor& positions, const Tensor* q_norm_weight, const Tensor& k_norm_weight,
                   Tensor* q, Tensor& k, std::int32_t tokens, cudaStream_t stream,
                   const Coefficients& coefficients = {}) {
-    const auto launch = [&]<int QHeads, int KHeads>() {
-        const dim3 grid(tokens, Pair ? QHeads / 8 + 1 : 1);
-        CUDA_CHECK(pdl::launch_consumer(
-            {dim3(grid), dim3(256), 0, stream},
-            rmsnorm_rope_d128_kernel<Pair, Coefficients, QHeads, KHeads>,
-            static_cast<const std::int32_t*>(positions.data),
-            q_norm_weight == nullptr ? nullptr
-                                     : static_cast<const __nv_bfloat16*>(q_norm_weight->data),
-            static_cast<const __nv_bfloat16*>(k_norm_weight.data),
-            q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
-            static_cast<__nv_bfloat16*>(k.data), coefficients));
-    };
-    if constexpr (Pair) {
-        if (q->ne[1] == 16) return launch.template operator()<16, 2>();
-    }
-    launch.template operator()<32, 8>();
+    const dim3 grid(tokens, Pair ? 5 : 1);
+    CUDA_CHECK(pdl::launch_consumer(
+        {dim3(grid), dim3(256), 0, stream}, rmsnorm_rope_d128_kernel<Pair, Coefficients>,
+        static_cast<const std::int32_t*>(positions.data),
+        q_norm_weight == nullptr ? nullptr : static_cast<const __nv_bfloat16*>(q_norm_weight->data),
+        static_cast<const __nv_bfloat16*>(k_norm_weight.data),
+        q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
+        static_cast<__nv_bfloat16*>(k.data), coefficients));
 }
 
 // One warp per head. At short widths (T <= 4) on 48-SM GB10, 1 head per block exposes 3x more CTAs

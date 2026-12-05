@@ -40,20 +40,20 @@ struct SlidingWindowAttentionPolicy {
     __device__ __forceinline__ void prime(int, int, int, int) {}
 };
 
-template <int Tokens, int WarpsPerCta, int KeyBlock, bool DirectOutput, int QHeads, int KVHeads>
+template <int Tokens, int WarpsPerCta, int KeyBlock, bool DirectOutput>
 __launch_bounds__(WarpsPerCta * 32, kContextQueryMinBlocksPerSm<WarpsPerCta, KeyBlock>) __global__
     void sliding_window_attention_split_partial_kernel(
-        const __nv_bfloat16* q, const __nv_bfloat16* query_k, const __nv_bfloat16* query_v,
-        const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ valid_columns,
-        const std::int32_t* __restrict__ lanes, const __nv_bfloat16* context_k,
-        const __half* context_v, int padded_context, int window_mask, bool causal, int max_context,
-        int split_capacity, float scale, float* __restrict__ partial_acc,
-        float* __restrict__ partial_m, float* __restrict__ partial_l,
-        __nv_bfloat16* __restrict__ out) {
+        const __nv_bfloat16* q, const __nv_bfloat16* query_k,
+        const __nv_bfloat16* query_v, const std::int32_t* __restrict__ positions,
+        const std::int32_t* __restrict__ valid_columns, const std::int32_t* __restrict__ lanes,
+        const __nv_bfloat16* context_k, const __half* context_v,
+        int padded_context, int window_mask, bool causal, int max_context, int split_capacity,
+        float scale, float* __restrict__ partial_acc, float* __restrict__ partial_m,
+        float* __restrict__ partial_l, __nv_bfloat16* __restrict__ out) {
     pdl::enter_streaming();
     const int batch = static_cast<int>(blockIdx.z);
     const std::int64_t lane_elements =
-        static_cast<std::int64_t>(kContextQueryHeadDim) * padded_context * KVHeads;
+        static_cast<std::int64_t>(kContextQueryHeadDim) * padded_context * kContextQueryKVHeads;
     context_k += lane_elements * lanes[batch];
     context_v += lane_elements * lanes[batch];
     const std::int32_t* batch_positions = positions + static_cast<std::int64_t>(Tokens) * batch;
@@ -63,14 +63,14 @@ __launch_bounds__(WarpsPerCta * 32, kContextQueryMinBlocksPerSm<WarpsPerCta, Key
         .window_mask    = window_mask,
         .causal         = causal,
     };
-    context_query_split_partial_body<SlidingWindowAttentionPolicy, Tokens, WarpsPerCta, KeyBlock,
-                                     DirectOutput, float, QHeads, KVHeads>(
+    context_query_split_partial_body<SlidingWindowAttentionPolicy, Tokens, WarpsPerCta,
+                                     KeyBlock, DirectOutput>(
         q, query_k, query_v, valid_columns, context_k, context_v, policy,
         DirectOutput && valid_columns[batch] == 0 ? 0 : batch_positions[0], max_context,
         split_capacity, scale, partial_acc, partial_m, partial_l, out);
 }
 
-template <int Tokens, int KeyBlock, int WarpsPerBlock, int QHeads>
+template <int Tokens, int KeyBlock, int WarpsPerBlock>
 __launch_bounds__(WarpsPerBlock * 32, 2) __global__ void sliding_window_attention_reduce_kernel(
     const float* __restrict__ partial_acc, const float* __restrict__ partial_m,
     const float* __restrict__ partial_l, const std::int32_t* __restrict__ positions,
@@ -79,7 +79,7 @@ __launch_bounds__(WarpsPerBlock * 32, 2) __global__ void sliding_window_attentio
     pdl::enter();
     const int length =
         positions[static_cast<std::int64_t>(Tokens) * static_cast<int>(blockIdx.z)];
-    context_query_reduce_body<float, Tokens, KeyBlock, WarpsPerBlock, 32, QHeads>(
+    context_query_reduce_body<float, Tokens, KeyBlock, WarpsPerBlock, 32>(
         partial_acc, partial_m, partial_l, length, min(length, window_mask), valid_columns,
         max_context, split_capacity, out);
 }

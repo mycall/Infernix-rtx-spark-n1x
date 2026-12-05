@@ -137,23 +137,11 @@ python3 -m tools.convert \
   --out models/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix
 ```
 
-For the causal Qwen4-35B-A3B DFlash2 companion, use the Qwen4-35B-A3B target configuration
-and tokenizer with the RadixArk draft checkpoint. [RadixArk model card](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
-
-```bash
-python3 -m tools.convert \
-  --model /path/to/Qwen4-35B-A3B \
-  --source dflash2=/path/to/RadixArk/Qwen4-35B-A3B-Dflash2 \
-  --components dflash2 --recipe qwen4_35b_a3b_dflash2 \
-  --name Qwen4-35B-A3B-DFlash2-Infernix \
-  --out models/Qwen4-35B-A3B-DFlash2-Infernix.infernix
-```
-
-Both recipes use `q8_g32_fp16` projections with absmax scales. The context K/V projections
-share the block's K/V words. Dynamic-convolution kernel projections, the selector projection
-and codebooks, norms and base kernels use BF16. The drafter reuses the main artifact's token
-embedding and its text or proposal head. The Flash-Next companion is 776 MB and the Qwen4-35B
-companion is 550 MB. [Companion artifact format](maintainer/artifact-container.md#43-companion-artifacts)
+The recipe stores the drafter as NInfer's official Qwen3.8-27B artifact stores its DFlash2:
+`q8_g32_fp16` projections (absmax scales; the context K/V projections share the block's K/V words),
+BF16 dynamic-convolution kernel projections, selector projection and codebooks, norms and base
+kernels. The drafter reuses the main artifact's token embedding and its text or proposal head, so
+the companion holds none of them (776 MB). See [container §4.3](maintainer/artifact-container.md#43-companion-artifacts).
 
 ## Change part of a recipe
 

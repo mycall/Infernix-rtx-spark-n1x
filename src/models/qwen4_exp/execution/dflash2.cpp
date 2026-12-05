@@ -53,7 +53,7 @@ void embed_tokens(const Tensor& ids, const Weight& table, Tensor& out, cudaStrea
 void require_q8(const Weight& weight, const char* name) {
     if (weight.qtype != QType::Q8_G32_FP16 || weight.layout != QuantLayout::RowSplit) {
         throw std::invalid_argument(std::string("Qwen4Exp DFlash2: ") + name +
-                                    " must be q8_g32_fp16");
+                                    " must be q8_g32_fp16 (tools.convert recipe qwen3_8_flash_next_dflash2)");
     }
 }
 
@@ -71,13 +71,13 @@ DFlash2::DFlash2(const Parameters& parameters, const DFlash2Config& config, Prop
     }
     const std::int32_t rows = head_ == ProposalHead::Optimized ? parameters_.draft_head.rows->weight.n
                                                                : dim(text_.vocab_size);
-    const bool fused_format = head_ == ProposalHead::Optimized
+    const bool fused = head_ == ProposalHead::Optimized
                            ? !parameters_.draft_head.rows->is_ggml() &&
                                  parameters_.draft_head.rows->weight.qtype == QType::Q4_G64_FP16 && rows == 131072
                            : parameters_.output_head_q8 && !parameters_.output_head_q8->is_ggml() &&
                                  parameters_.output_head_q8->weight.qtype == QType::Q8_G32_FP16;
     const bool screened = head_ == ProposalHead::Optimized && parameters_.draft_head.screen.has_value();
-    if (rows != dim(config_.head_rows) || (config_.fused_head && !fused_format) || screened != config_.screened_head) {
+    if (rows != dim(config_.head_rows) || fused != config_.fused_head || screened != config_.screened_head) {
         throw std::logic_error("Qwen4Exp DFlash2: the bound head differs from the planned one");
     }
     require_q8(p_.feature_projection.weight, "the feature projection");
@@ -196,7 +196,6 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
         embed_tokens(ids.view({columns}), parameters_.token_embedding, flat, s);
     }
     const ops::SlidingWindowAttentionExecutionEnvelope envelope{0, max_context_};
-    const auto mask = config_.causal ? ops::SlidingWindowMask::Causal : ops::SlidingWindowMask::Symmetric;
     const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
     for (std::size_t l = 0; l < p_.layers.size(); ++l) {
         const auto& layer = p_.layers[l];
@@ -225,7 +224,7 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
             }
             ops::rmsnorm_rope(positions, layer.query_norm, layer.key_norm, p_.rope, q, k, s);
             ops::sliding_window_attention(q, k, v, positions, call.valid_columns, call.slots, {D, Hq, Hk},
-                                          config_.window, mask, scale, ring_[l], envelope,
+                                          config_.window, ops::SlidingWindowMask::Symmetric, scale, ring_[l], envelope,
                                           work_, attention, s);
             {
                 auto scratch_scope = work_.scope();
@@ -296,7 +295,7 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
         context = std::max(context, (H * cells * 2 + kSlack) +
                                         ops::linear_workspace_capacity_bytes(kQ8, dim(H), dim(F), kA16, 1, dim(cells)) +
                                         ops::context_kv_materialize_workspace_capacity_bytes(
-                                            dim(config.layers), rows, 1, columns, dim(config.attention.kv_heads)));
+                                            static_cast<std::int32_t>(config.layers), rows, 1, columns));
     }
     // propose at the widest block (every buffer grows with W and B): the residual, one branch's
     // buffers and scratch, then the head's candidates and the selector.

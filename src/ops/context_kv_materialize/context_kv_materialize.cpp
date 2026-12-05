@@ -20,10 +20,11 @@ namespace {
 // The registered context widths: Qwen3.8-27B's DFlash2 (5120), Qwen3.8-Flash-Next's (2560),
 // Qwen3.5-122B-A10B's (3072) and Inkling 2 Mini's (2304).
 bool registered_hidden(std::int32_t hidden) {
-    return hidden == 2048 || hidden == 5120 || hidden == 2560 || hidden == 3072 || hidden == 2304;
+    return hidden == 5120 || hidden == 2560 || hidden == 3072 || hidden == 2304;
 }
+constexpr std::int32_t kKVSize     = 1024;
 constexpr std::int32_t kHeadDim    = 128;
-
+constexpr std::int32_t kKVHeads    = 8;
 constexpr std::int32_t kCapacity   = 2048;
 bool registered_capacity(std::uint32_t capacity) {
     return capacity == 2048 || capacity == 4096 || capacity == 8192;
@@ -44,16 +45,16 @@ void require_tensor(const Tensor& tensor, DType dtype, std::int32_t n0, std::int
     }
 }
 
-void require_weight(const Weight& weight, std::int32_t hidden, int kv_size, const char* name) {
+void require_weight(const Weight& weight, std::int32_t hidden, const char* name) {
     const std::uint64_t code_bytes =
-        static_cast<std::uint64_t>(kv_size) * static_cast<std::uint64_t>(hidden);
+        static_cast<std::uint64_t>(kKVSize) * static_cast<std::uint64_t>(hidden);
     const std::uint64_t scale_bytes =
-        static_cast<std::uint64_t>(kv_size) * static_cast<std::uint64_t>(hidden / 32) * 2U;
+        static_cast<std::uint64_t>(kKVSize) * static_cast<std::uint64_t>(hidden / 32) * 2U;
     if (weight.qtype != QType::Q8_G32_FP16 || weight.layout != QuantLayout::RowSplit ||
         weight.scale_dtype != DType::FP16 || weight.group != 32 || weight.group_size != 32 ||
-        weight.ndim != 2 || weight.n != kv_size || weight.k != hidden ||
-        weight.shape[0] != kv_size || weight.shape[1] != hidden ||
-        weight.padded_shape[0] != kv_size || weight.padded_shape[1] != hidden ||
+        weight.ndim != 2 || weight.n != kKVSize || weight.k != hidden ||
+        weight.shape[0] != kKVSize || weight.shape[1] != hidden ||
+        weight.padded_shape[0] != kKVSize || weight.padded_shape[1] != hidden ||
         weight.qhigh != nullptr || weight.high_plane_bytes != 0 ||
         weight.payload_bytes < code_bytes + scale_bytes || !aligned_to(weight.qdata, 16) ||
         !aligned_to(weight.scales, 4)) {
@@ -86,40 +87,34 @@ void require_interval(std::int32_t batch, std::int32_t min_width, std::int32_t m
 }
 
 template <class Allocator>
-Tensor allocate_key_scratch(Allocator& allocator, std::int32_t columns, std::int32_t layers,
-                            int kv_heads) {
-    return allocator.alloc(DType::FP32, {kv_heads * kHeadDim, columns, layers});
+Tensor allocate_key_scratch(Allocator& allocator, std::int32_t columns, std::int32_t layers) {
+    return allocator.alloc(DType::FP32, {kKVSize, columns, layers});
 }
 
-std::size_t key_scratch_capacity(std::int32_t columns, std::int32_t layers, int kv_heads) {
+std::size_t key_scratch_capacity(std::int32_t columns, std::int32_t layers) {
     WorkspaceLayoutBuilder layout;
-    (void)allocate_key_scratch(layout, columns, layers, kv_heads);
+    (void)allocate_key_scratch(layout, columns, layers);
     return layout.peak_bytes(1);
 }
 
 void validate_cache(const CyclicKVCacheLayerView& cache, std::int32_t padded,
-                    std::int32_t lane_capacity, int kv_heads) {
+                    std::int32_t lane_capacity) {
     if (!registered_capacity(cache.capacity) ||
         cache.padded_capacity != static_cast<std::uint32_t>(padded) ||
-        cache.num_kv_heads != kv_heads || cache.head_dim != kHeadDim ||
-        cache.lane_capacity != lane_capacity ||
-        padded < static_cast<std::int32_t>(cache.capacity) || lane_capacity <= 0) {
+        cache.num_kv_heads != kKVHeads || cache.head_dim != kHeadDim ||
+        cache.lane_capacity != lane_capacity || padded < static_cast<std::int32_t>(cache.capacity) ||
+        lane_capacity <= 0) {
         throw std::invalid_argument("context_kv_materialize: invalid cyclic cache geometry");
     }
-    require_tensor(cache.k, DType::BF16, kHeadDim, padded, kv_heads, lane_capacity, 16, "cache K");
-    require_tensor(cache.v, DType::FP16, kHeadDim, padded, kv_heads, lane_capacity, 16, "cache V");
+    require_tensor(cache.k, DType::BF16, kHeadDim, padded, kKVHeads, lane_capacity, 16, "cache K");
+    require_tensor(cache.v, DType::FP16, kHeadDim, padded, kKVHeads, lane_capacity, 16, "cache V");
 }
 
 } // namespace
 
-std::size_t context_kv_materialize_workspace_capacity_bytes(std::int32_t layers,
-                                                            std::int32_t batch_size,
+std::size_t context_kv_materialize_workspace_capacity_bytes(std::int32_t layers, std::int32_t batch_size,
                                                             std::int32_t min_width,
-                                                            std::int32_t max_width,
-                                                            std::int32_t kv_heads) {
-    if (kv_heads != 2 && kv_heads != 8) {
-        throw std::invalid_argument("context_kv_materialize workspace: expected 2 or 8 KV heads");
-    }
+                                                            std::int32_t max_width) {
     if (layers < 0 || !context_kv_materialize_layer_count(static_cast<std::size_t>(layers))) {
         throw std::invalid_argument("context_kv_materialize workspace: the drafter has 5 or 6 layers");
     }
@@ -131,7 +126,7 @@ std::size_t context_kv_materialize_workspace_capacity_bytes(std::int32_t layers,
         const int columns = count * batch_size;
         if (detail::context_kv_materialize_uses_scratch(
                 detail::context_kv_materialize_route(columns)))
-            capacity = std::max(capacity, key_scratch_capacity(columns, layers, kv_heads));
+            capacity = std::max(capacity, key_scratch_capacity(columns, layers));
     }
     return capacity;
 }
@@ -145,8 +140,7 @@ void context_kv_materialize(
     const std::int32_t width  = context.ne[1];
     const std::int32_t batch  = context.ne[2];
     if (!registered_hidden(hidden)) {
-        throw std::invalid_argument(
-            "context_kv_materialize: H must be 2048, 2304, 2560, 3072 or 5120");
+        throw std::invalid_argument("context_kv_materialize: H must be 5120, 2560, 3072 or 2304");
     }
     if (!(rope_theta > 1.0F) || !std::isfinite(rope_theta)) {
         throw std::invalid_argument("context_kv_materialize: theta must be finite and above 1");
@@ -170,14 +164,13 @@ void context_kv_materialize(
         throw std::overflow_error("context_kv_materialize: padded capacity exceeds int32");
     }
     const std::int32_t padded = static_cast<std::int32_t>(layers.front().cache.padded_capacity);
-    const int kv_heads        = hidden == 2048 ? 2 : 8;
     const std::int32_t lane_capacity = layers.front().cache.lane_capacity;
     for (std::size_t index = 0; index < layers.size(); ++index) {
         const ContextKVMaterializeLayerView& layer = layers[index];
-        require_weight(layer.key_weight, hidden, kv_heads * kHeadDim, "key weight");
-        require_weight(layer.value_weight, hidden, kv_heads * kHeadDim, "value weight");
+        require_weight(layer.key_weight, hidden, "key weight");
+        require_weight(layer.value_weight, hidden, "value weight");
         require_tensor(layer.key_norm_weight, DType::BF16, kHeadDim, 1, 1, 1, 4, "key norm weight");
-        validate_cache(layer.cache, padded, lane_capacity, kv_heads);
+        validate_cache(layer.cache, padded, lane_capacity);
         if (layer.cache.capacity != layers.front().cache.capacity) {
             throw std::invalid_argument("context_kv_materialize: every layer's ring has one capacity");
         }
@@ -189,8 +182,7 @@ void context_kv_materialize(
     auto scope        = workspace.scope();
     Tensor key_scratch;
     if (detail::context_kv_materialize_uses_scratch(route))
-        key_scratch = allocate_key_scratch(workspace, columns,
-                                           static_cast<std::int32_t>(layers.size()), kv_heads);
+        key_scratch = allocate_key_scratch(workspace, columns, static_cast<std::int32_t>(layers.size()));
     // theta^(-2j/128): the stored words of the 1e7 table, else prepare_rope's (so these keys rotate
     // exactly as a prepared rmsnorm_rope rotates the query block's).
     static constexpr std::array<double, 64> k1e7{INFERNIX_DFLASH_ROPE_1E7_INV_FREQUENCY};

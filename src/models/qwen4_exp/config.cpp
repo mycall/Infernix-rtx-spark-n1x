@@ -356,7 +356,7 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
                          "num_key_value_heads", "head_dim", "num_hidden_layers", "max_position_embeddings",
                          "rms_norm_eps", "rope_parameters", "layer_types", "sliding_window", "dflash_config",
                          "target_config"},
-                        {"is_causal", "target_feature"}, "DFlash2 config");
+                        {}, "DFlash2 config");
         const auto& names = value.at("architectures");
         if (!names.is_array() || names.size() != 1 || names[0] != "DFlash2DraftModel" || value.at("model_type") != "qwen3") {
             throw ArtifactError("the draft model is not a DFlash2DraftModel");
@@ -371,13 +371,6 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
             throw ArtifactError("the DFlash2 drafter was converted for another target (" + t.dump() + ")");
         }
         DFlash2Config out;
-        out.causal                = value.value("is_causal", false);
-        if (value.contains("target_feature")) {
-            if (value.at("target_feature") != "next_attention_input") {
-                throw ArtifactError("unsupported DFlash2 target_feature");
-            }
-            out.next_attention_input = true;
-        }
         out.layers                = dimension(value, "num_hidden_layers");
         out.attention.heads       = dimension(value, "num_attention_heads");
         out.attention.kv_heads    = dimension(value, "num_key_value_heads");
@@ -406,7 +399,7 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
         if (!taps.is_array() || taps.empty()) { throw ArtifactError("target_layer_ids must be nonempty"); }
         for (const auto& tap : taps) {
             const auto layer = integer(tap, "target layer", false);
-            if (layer >= target.num_hidden_layers || (out.next_attention_input && layer + 1 >= target.num_hidden_layers) ||
+            if (layer >= target.num_hidden_layers ||
                 (!out.target_layer_ids.empty() && layer <= out.target_layer_ids.back())) {
                 throw ArtifactError("target_layer_ids must be ascending target layers");
             }

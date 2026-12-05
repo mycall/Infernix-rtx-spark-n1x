@@ -13,9 +13,9 @@ namespace infernix::ops {
 
 /**
  * Returns the transient capacity required by rmsnorm_dynamic_grouped_conv_prepare at hidden width
- * H (2048, 2304, 2560, 3072 or 5120) for every width/batch pair in the inclusive intervals. Width
- * endpoints lie in [2,16], batch endpoints in [1,8]. Capacity covers every shape-selected route in
- * the requested domain.
+ * H (5120, 2560, 3072 or 2304) for every width/batch pair in the inclusive intervals. Width endpoints lie
+ * in [2,16], batch endpoints in [1,8]. Capacity covers every shape-selected route in the requested
+ * domain.
  */
 [[nodiscard]] std::size_t rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
     std::int32_t hidden, std::int32_t min_width, std::int32_t max_width,
@@ -25,7 +25,7 @@ namespace infernix::ops {
  * Op: rmsnorm_dynamic_grouped_conv_prepare
  *
  * Math / indexing:
- *   H in {2048,2304,2560,3072,5120}, W=2..16, group width 16,
+ *   H=5120 (Qwen3.8-27B's DFlash2) or H=2560 (Qwen3.8-Flash-Next's), W=2..16, group width 16,
  *   G=H/16, sides=2, taps=2. For h=16*g+j:
  *
  *     inv[i,b] = rsqrt(sum_h residual[h,i,b]^2 / H + eps)
@@ -70,10 +70,9 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
 
 /**
  * Returns the transient capacity required by linear_dynamic_grouped_conv_add for every width/batch
- * pair in the inclusive intervals. (hidden, input_rows) is (2048, 2048|6144), (5120, 4096|17408),
- * (2560, 4096|7680), (3072, 4096|9216) or (2304, 4096|6912), widths lie in [2,16], and batch sizes
- * in [1,8]. Capacity follows every shape-selected production route of a projection_weight in
- * `qtype` (Q8_G32_FP16, or NVFP4 at (2304, 6912)).
+ * pair in the inclusive intervals. (hidden, input_rows) is (5120, 4096|17408), (2560,
+ * 4096|7680), (3072, 4096|9216) or (2304, 4096|6912), widths lie in [2,16], and batch sizes in [1,8]. Capacity follows every
+ * shape-selected production route of a projection_weight in `qtype` (Q8_G32_FP16, or NVFP4 at (2304, 6912)).
  */
 [[nodiscard]] std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
     std::int32_t hidden, std::int32_t input_rows, std::int32_t min_width, std::int32_t max_width,
@@ -83,9 +82,8 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
  * Op: linear_dynamic_grouped_conv_add
  *
  * Math / indexing:
- *   H=2048 with C in {2048, 6144} (Qwen4-35B), H=5120 with C in {4096, 17408} (Qwen3.8-27B's
- * DFlash2) or H=2560 with C in {4096, 7680} (Qwen3.8-Flash-Next's), W=2..16, group width 16,
- * G=H/16. For h=16*g+j:
+ *   H=5120 with C in {4096, 17408} (Qwen3.8-27B's DFlash2) or H=2560 with C in {4096, 7680}
+ *   (Qwen3.8-Flash-Next's), W=2..16, group width 16, G=H/16. For h=16*g+j:
  *
  *     z[h,i,b] = sum_c projection_weight[h,c] * x[c,i,b]
  *

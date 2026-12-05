@@ -1,6 +1,6 @@
-// The DFlash2 drafter in Qwen4Exp's Program (docs/maintainer/dflash.md): every
+// The DFlash2 drafter in Qwen4Exp's Program (docs/maintainer/dflash.md, Qwen3.8-Flash-Next): every
 // lane keeps a context ring of the drafter's K/V for its last `window` positions, projected from the
-// target's features (completed stream means or the following layers' attention inputs). A speculating round
+// target's features (the stream mean of the tapped layers' completed residuals). A speculating round
 // proposes once (execution::DFlash2::propose, one graph per batch size); its drafts and their laws
 // are verified by sparse rejection sampling; the commit then writes the committed columns' context
 // into the ring (one graph per batch size and width). Prefill calls, forced tokens and layer walks
@@ -243,14 +243,15 @@ void ProgramImpl::dflash2_call_context(std::int32_t batch, std::int32_t width) {
     dflash2_context(column, n, positions[width - n], slots[0]);
 }
 
-Tensor ProgramImpl::dflash2_walk_feature_columns(std::size_t first, std::size_t end) {
+void ProgramImpl::dflash2_walk_features(std::size_t first, std::size_t end, std::uint32_t layer, const Tensor& residual) {
     // The span's last window [from, T) lands in the call region; this group holds columns [lo, hi).
     const std::int32_t T    = walk_.offsets.back() + walk_.widths.back();
     const std::int32_t from = T - std::min(T, dim(plan_.dflash2_config->window));
     const std::int32_t lo = walk_.offsets[first], hi = walk_.offsets[end - 1] + walk_.widths[end - 1];
     const std::int32_t a = std::max(lo, from);
-    if (a >= hi) { return {}; }
-    return dflash_feature_columns(plan_.dflash_round_columns + (a - from), hi - a);
+    if (a >= hi) { return; }
+    forward_->capture_draft_features(layer, residual.slice(1, a - lo, hi - a),
+                                     dflash_feature_columns(plan_.dflash_round_columns + (a - from), hi - a));
 }
 
 void ProgramImpl::dflash2_walk_context(Lane& lane, std::uint32_t index) {

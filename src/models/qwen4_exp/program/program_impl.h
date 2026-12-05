@@ -8653,7 +8653,7 @@ private:
     void dflash2_call_context(std::int32_t batch, std::int32_t width);
     // A layer walk: a tapped layer's completed residual for the span's last window, and after the
     // span the window into the ring.
-    Tensor dflash2_walk_feature_columns(std::size_t first, std::size_t end);
+    void dflash2_walk_features(std::size_t first, std::size_t end, std::uint32_t layer, const Tensor& residual);
     void dflash2_walk_context(Lane& lane, std::uint32_t index);
     // n consecutive positions from `first` of lane `slot`, whose features stand at `column`, into the ring.
     void dflash2_context(std::int32_t column, std::int32_t n, std::int32_t first, std::int32_t slot);

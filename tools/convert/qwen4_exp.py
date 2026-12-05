@@ -25,7 +25,7 @@ from tools.flash_next.ngram import NgramConfig, head_tables, layer_multipliers
 
 from .methods import PrepareRequest, PreparedMethod
 from .model import Model, Parameter
-from .qwen3_5 import _Builder, _f32, _fixed, _positive, _rope_source, draft_config, vision_config
+from .qwen3_5 import _Builder, _f32, _fixed, _positive, _rope_source, vision_config
 from .resources import load_resources
 from .sources.logical import LogicalSource
 from .sources.modelopt import (
@@ -759,33 +759,6 @@ def build_model(
         builder.block("mtp/layers/0/", "mtp.layers.0.", base, config, "full_attention", mtp=True)
     if "vision" in selected:
         builder.vision(base, records["vision"]["config"], h)
-    return model
-
-
-def build_dflash2_companion(base: SafetensorsSource, draft: SafetensorsSource) -> Model:
-    """Bind the draft weights and declare the target identity and heads used at load."""
-    target = text_config(base.config, mtp=False)
-    config = draft_config(draft.config, target, "dflash2")
-    if config.get("is_causal"):
-        # The Qwen4-35B SGLang/SpecForge export taps the next block's learned
-        # attention input after HC mixing, using the preceding block's index.
-        config["target_feature"] = "next_attention_input"
-        if max(config["dflash_config"]["target_layer_ids"]) + 1 >= target["num_hidden_layers"]:
-            raise ValueError("DFlash2 next_attention_input tap requires a following target layer")
-    config["target_config"] = {
-        key: target[key] for key in ("architectures", "hidden_size", "vocab_size", "num_hidden_layers")
-    }
-    _, _, count, special = load_resources(base.root, vocab_size=target["vocab_size"], model_family="qwen4_exp")
-    if config["dflash_config"]["selector_top_k"] > count:
-        raise ValueError("DFlash2 selector_top_k exceeds public token domain")
-    model = Model(
-        {"dflash2": {"config": config, "target": "text"}},
-        target=target,
-        token_count=count,
-        special_token_ids=special,
-        external_uses=(("text/output_head", "dflash2/final_hidden"), ("proposal/head", "dflash2/final_hidden")),
-    )
-    _Qwen4ExpBuilder(model).draft(draft, config, target, "dflash2")
     return model
 
 

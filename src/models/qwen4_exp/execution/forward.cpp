@@ -236,13 +236,7 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
         CUDA_CHECK(cudaEventCreateWithFlags(&split_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
         CUDA_CHECK(cudaEventCreateWithFlags(&guess_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
     }
-    if (const auto& dflash2 = parameters_.model.config().dflash2) {
-        draft_taps_ = dflash2->target_layer_ids;
-        draft_next_input_ = dflash2->next_attention_input;
-        if (draft_next_input_) {
-            for (auto& layer : draft_taps_) { ++layer; }
-        }
-    }
+    if (const auto& dflash2 = parameters_.model.config().dflash2) { draft_taps_ = dflash2->target_layer_ids; }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
 }
 
@@ -431,7 +425,7 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
         Tensor xm       = inject_mix(block.mlp_hc, y, inject_a, residual, &inject);
         // The combine injects its output directly unless a tap records it.
         const bool fused_inject = tap == nullptr || tap->moe_outputs == nullptr;
-        if (fused_inject && !draft_next_input_ && batch.draft_features.data != nullptr &&
+        if (fused_inject && batch.draft_features.data != nullptr &&
             batch.draft_features.ne[0] ==
                 dim(config_.hidden_size) * static_cast<std::int32_t>(draft_taps_.size()) &&
             batch.draft_features.ne[1] <= T) {
@@ -464,8 +458,10 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
     } catch (const std::exception& error) {
         throw std::runtime_error("qwen4_exp/layers/" + std::to_string(layer) + ": " + error.what());
     }
-    if (!draft_next_input_ && draft_mean_ptr == nullptr) {
-        capture_draft_features(layer, residual, batch.draft_features);
+    if (batch.draft_features.data != nullptr && draft_mean_ptr == nullptr) {
+        const std::int32_t n = batch.draft_features.ne[1], T = residual.ne[1];
+        if (n > T) { throw std::invalid_argument("Qwen4Exp forward: DFlash2 features exceed the call"); }
+        capture_draft_features(layer, residual.slice(1, T - n, n), batch.draft_features);
     }
     if (tap != nullptr && tap->residuals != nullptr) {
         Tensor& copy = tap->residuals->at(layer);
@@ -476,28 +472,19 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
     }
 }
 
-void Forward::capture_draft_features(std::uint32_t layer, const Tensor& source, const Tensor& features) {
-    if (features.data == nullptr) { return; }
+void Forward::capture_draft_features(std::uint32_t layer, const Tensor& residual, const Tensor& features) {
     const auto& taps = draft_taps_;
     const auto it    = std::find(taps.begin(), taps.end(), layer);
     if (it == taps.end()) { return; }
     const std::int32_t H = dim(config_.hidden_size);
-    const auto n = features.ne[1];
-    if (n > source.ne[1] || features.ne[0] != H * static_cast<std::int32_t>(taps.size())) {
-        throw std::invalid_argument("Qwen4Exp forward: DFlash2 features do not match the target columns");
+    if (features.ne[1] != residual.ne[1] || features.ne[0] != H * static_cast<std::int32_t>(taps.size())) {
+        throw std::invalid_argument("Qwen4Exp forward: DFlash2 features do not match the residual");
     }
-    const Tensor tail = source.slice(1, source.ne[1] - n, n);
     Tensor out = features.slice(0, static_cast<std::int32_t>(it - taps.begin()) * H, H);
-    if (draft_next_input_) {
-        CUDA_CHECK(cudaMemcpy2DAsync(out.data, out.nb[1], tail.data, tail.nb[1], sizeof(std::uint16_t) * H, n,
-                                     cudaMemcpyDeviceToDevice, device_.stream));
-    } else {
-        ops::hyper_connection_stream_mean(tail, dim(config_.hc.streams), out, device_.stream);
-    }
+    ops::hyper_connection_stream_mean(residual, dim(config_.hc.streams), out, device_.stream);
 }
 
 Tensor Forward::mixer(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xa) {
-    if (draft_next_input_) { capture_draft_features(layer, xa, batch.draft_features); }
     const auto& block           = parameters_.layers[layer];
     const std::int32_t T        = batch.ids.ne[0];
     const std::uint32_t compact = config_.compact_layer_indices[layer];

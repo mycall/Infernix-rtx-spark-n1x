@@ -5,7 +5,6 @@
 #include "artifact/reader.h"
 #include "core/ggml_format.h"
 #include "artifact/views.h"
-#include "infernix/ops/linear_topk.h"
 #include "models/qwen3_5/load/vision_overlay.h"
 #include "models/registry.h"
 
@@ -695,16 +694,6 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             d.screened_head       = proposal && out->weights.proposal && out->weights.proposal->screen.valid();
             d.fused_head          = !d.ggml_head && (proposal ? tensor.format == "q4_g64_fp16" && d.head_rows == 131072U
                                                               : tensor.format == "q8_g32_fp16");
-            if (d.fused_head) {
-                // A registered head format can still have an unregistered hidden width (e.g. 2048).
-                // The materialized FP32 projection handles these widths.
-                try {
-                    (void)ops::linear_topk_workspace_capacity_bytes(artifact::parse_format(tensor.format),
-                                                                    d.head_rows, out->config.text.hidden_size, 1, 1);
-                } catch (const std::invalid_argument&) {
-                    d.fused_head = false;
-                }
-            }
         }
         Bindings draft(draft_binder, out->pending.size());
         out->draft_first     = out->pending.size();
