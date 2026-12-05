@@ -356,7 +356,7 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
                          "num_key_value_heads", "head_dim", "num_hidden_layers", "max_position_embeddings",
                          "rms_norm_eps", "rope_parameters", "layer_types", "sliding_window", "dflash_config",
                          "target_config"},
-                        {"is_causal"}, "DFlash2 config");
+                        {"is_causal", "target_feature"}, "DFlash2 config");
         const auto& names = value.at("architectures");
         if (!names.is_array() || names.size() != 1 || names[0] != "DFlash2DraftModel" || value.at("model_type") != "qwen3") {
             throw ArtifactError("the draft model is not a DFlash2DraftModel");
@@ -381,6 +381,11 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
         if (value.contains("is_causal")) {
             if (!value.at("is_causal").is_boolean()) { throw ArtifactError("is_causal must be boolean"); }
             out.causal = value.at("is_causal").get<bool>();
+        }
+        // The native companion recorded the feature that upstream now derives from is_causal.
+        if (value.contains("target_feature") &&
+            (!out.causal || value.at("target_feature") != "next_attention_input")) {
+            throw ArtifactError("unsupported DFlash2 target_feature");
         }
         require_members(value.at("rope_parameters"), {"rope_theta"}, {}, "DFlash2 RoPE");
         out.rope_theta = positive_float(value.at("rope_parameters"), "rope_theta");
