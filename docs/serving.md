@@ -51,37 +51,24 @@ and prefill remain outside speculative acceleration. A later request cannot enab
 omitted at startup. The artifact need only contain the Text backbone and the optional components
 selected for this process.
 
-### HC4-W4Dense with DFlash2 on N1X under WSLC
+### Native Windows ARM64 serving on N1X
 
-The [PowerShell launcher](../tools/run_wslc_hc4_dflash2.ps1) uses a local ARM64 CUDA 13.5
-image containing `infernix-serve` and a WSLC volume containing
-`Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram`. It looks for the HC4-W4Dense model and
-the Infernix DFlash2 companion in their respective directories under `$env:USERPROFILE\models`.
-Use `-ModelsDirectory` or `-Image` to override those defaults.
+Build the server and set PATH as shown in the [native Windows build guide](../README.md#native-windows-arm64-build-on-n1x).
+Run one launcher at a time from the repository root in PowerShell 7.
+
+| Model | Launcher | Default drafter |
+| --- | --- | --- |
+| Qwen4-35B-A3B FastQ-RHT16 | [run_qwen4_35b.ps1](../tools/run_qwen4_35b.ps1) | DFlash2 companion |
+| Qwen3.8 Flash-Next FastQ-RHT16 | [run_qwen38_fn.ps1](../tools/run_qwen38_fn.ps1) | Built-in MTP |
+
+After the server logs that it is listening, check it from a second PowerShell window.
 
 ```powershell
-wslc build -f Dockerfile.n1x -t infernix:n1x .
-.\tools\prepare_wslc_hc4_ngram.ps1
-.\tools\run_wslc_hc4_dflash2.ps1
-Invoke-RestMethod http://127.0.0.1:8001/health
+Invoke-RestMethod http://127.0.0.1:18002/health
+Invoke-RestMethod http://127.0.0.1:18002/v1/models
 ```
 
-This profile serves the native 262,144-token context with three DFlash2 drafts per round. Prompt, reasoning and final output share that window. A client that omits its output limit can generate until the remaining context is exhausted or the model stops. The launcher reserves 4 GiB of guest RAM and defaults to four concurrent requests sharing the 1,048,576-token INT8 KV pool, sized for four full context windows on the 96 GiB partition. Use `-KvCapacity` to size the shared pool, `-MaxContext` to size each window, or `-DefaultMaxTokens` to set a smaller default completion budget.
-
-The N1X launcher defaults to 4,096-token prefill chunks. Use `-PrefillChunk 8192` to reproduce the [long-prompt comparison](../bench/n1x/20261124-long-prefill.md).
-
-The N1X launcher enables `--fast-path preemption` so workers can grow their KV allocations as they generate.
-It uses 4 GiB of pinned host memory for prefix reuse and allows up to 300 seconds for preparation and admission.
-The longer deadline lets a worker wait through a cold prefill. To recreate an existing n1x-ai service with its configured profile, run
-`.\n1x.ps1 recreate -Profile infernix-hc4` and then `.\n1x.ps1 wait -Profile infernix-hc4`.
-See the [worker admission measurements](../bench/n1x/20261123-admission-experiments.md)
-and [host prefix-cache comparison](../bench/n1x/20261123-partition-comparison.md).
-
-The daily profile uses eager CUDA launches. After the November 24 upstream sync, captured
-graphs passed the previously failing seeded sampling check but missed one four-client
-inventory reply. Eager execution passed every inventory turn. See the
-[N1X comparison](gb10/20261124-changelog.md#cuda-graph-replay).
-The endpoint becomes available after the model loads and warmup completes.
+The default API model ID is `infernix-fastq`. Both launchers accept `-Port`, `-ModelId`, and `-ModelDirectory`. For Qwen4, use `-Backend mtp` to select the built-in drafter or `-DraftPath` to point to a different DFlash2 companion. See [Qwen4 session results](../README.md#qwen4-35b-a3b-performance-on-rtx-spark-n1x).
 
 ### OpenCode lookup worker on N1X
 

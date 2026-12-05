@@ -1,6 +1,6 @@
 # N1X branch and measurements
 
-The production recipe builds the ARM64 CUDA 13.5 server with `Dockerfile.n1x`. See [serving on N1X](../../docs/serving.md#hc4-w4dense-with-dflash2-on-n1x-under-wslc) for artifact layout, n-gram preparation and the loopback endpoint. Model weights and the 29,127,258,112-byte n-gram are external inputs. The Docker build creates its Ninja tree inside the build stage and needs no previous host build, WSLC image, or temporary checkout.
+The production recipe builds the ARM64 CUDA 13.5 server with `Dockerfile.n1x`. See [serving on N1X](#hc4-w4dense-with-dflash2-on-n1x-under-wslc) for artifact layout, n-gram preparation and the loopback endpoint. Model weights and the 29,127,258,112-byte n-gram are external inputs. The Docker build creates its Ninja tree inside the build stage and needs no previous host build, WSLC image, or temporary checkout.
 
 ## Refreshing from upstream
 
@@ -90,7 +90,7 @@ For a four-client comparison with the new HC4 default, pass
 record peak dedicated memory. FastQ's headroom at this size still needs measurement.
 The disposable session follows the same cleanup path as HC4.
 
-Use PowerShell 7.2+, the .NET 11 SDK and runtime, and a sibling `n1x-ai` checkout containing commit `38cd442` (override with `-N1xAi`). Run one profile at a time. A local mutex serializes benchmark runs, and local measurements check for listeners on the other standard comparison ports (8000, 8001, 8081). Use the same N1X partition, power settings and background load for both profiles, with a freshly started server for each run. The [N1X launch recipe](../../docs/serving.md#hc4-w4dense-with-dflash2-on-n1x-under-wslc) builds and stages the Infernix service. The stock comparison profile uses the 96 GiB partition. Start the comparison profile before its run.
+Use PowerShell 7.2+, the .NET 11 SDK and runtime, and a sibling `n1x-ai` checkout containing commit `38cd442` (override with `-N1xAi`). Run one profile at a time. A local mutex serializes benchmark runs, and local measurements check for listeners on the other standard comparison ports (8000, 8001, 8081). Use the same N1X partition, power settings and background load for both profiles, with a freshly started server for each run. The [N1X launch recipe](#hc4-w4dense-with-dflash2-on-n1x-under-wslc) builds and stages the Infernix service. The stock comparison profile uses the 96 GiB partition. Start the comparison profile before its run.
 
 ```powershell
 .\bench\n1x\Test-Speed.ps1 -Profile infernix-hc4 -ContainerName infernix-n1x-hc4-256k -OutDir "$env:LOCALAPPDATA/infernix-bench/current-hc4"
@@ -106,3 +106,35 @@ The long-context client targets `net11.0` for all three profiles. The short inve
 Compare the first short request separately from subsequent requests. The pinned long client salts vLLM histories and the archived Infernix adaptation omits that field. Check observed cached tokens before comparing cold prompt latency. Wall time for a group that dropped a history cannot establish a speed advantage. Model loading, disk I/O during startup, and quality outside these tasks require separate evidence.
 
 On November 29 the two HC4/DFlash2 host directories contained 97.18 GiB in file lengths, including the 27.13 GiB source n-gram. A staged WSLC n-gram can consume additional storage. The N1X host had no such named volume at inspection. For the retention decision, compare the current profile's fully correct workflow time on the context sizes and concurrency you use against that footprint. The [later same-partition comparison](20261123-partition-comparison.md#two-profiles-at-96-gib) and [long admission experiments](20261123-admission-experiments.md#full-histories) provide the historical controls.
+
+## HC4-W4Dense with DFlash2 on N1X under WSLC
+
+The [PowerShell launcher](../../tools/run_wslc_hc4_dflash2.ps1) uses a local ARM64 CUDA 13.5
+image containing `infernix-serve` and a WSLC volume containing
+`Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram`. It looks for the HC4-W4Dense model and
+the Infernix DFlash2 companion in their respective directories under `$env:USERPROFILE\models`.
+Use `-ModelsDirectory` or `-Image` to override those defaults.
+
+```powershell
+wslc build -f Dockerfile.n1x -t infernix:n1x .
+.\tools\prepare_wslc_hc4_ngram.ps1
+.\tools\run_wslc_hc4_dflash2.ps1
+Invoke-RestMethod http://127.0.0.1:8001/health
+```
+
+This profile serves the native 262,144-token context with three DFlash2 drafts per round. Prompt, reasoning and final output share that window. A client that omits its output limit can generate until the remaining context is exhausted or the model stops. The launcher reserves 4 GiB of guest RAM and defaults to four concurrent requests sharing the 1,048,576-token INT8 KV pool, sized for four full context windows on the 96 GiB partition. Use `-KvCapacity` to size the shared pool, `-MaxContext` to size each window, or `-DefaultMaxTokens` to set a smaller default completion budget.
+
+The N1X launcher defaults to 4,096-token prefill chunks. Use `-PrefillChunk 8192` to reproduce the [long-prompt comparison](20261124-long-prefill.md).
+
+The N1X launcher enables `--fast-path preemption` so workers can grow their KV allocations as they generate.
+It uses 4 GiB of pinned host memory for prefix reuse and allows up to 300 seconds for preparation and admission.
+The longer deadline lets a worker wait through a cold prefill. To recreate an existing n1x-ai service with its configured profile, run
+`.\n1x.ps1 recreate -Profile infernix-hc4` and then `.\n1x.ps1 wait -Profile infernix-hc4`.
+See the [worker admission measurements](20261123-admission-experiments.md)
+and [host prefix-cache comparison](20261123-partition-comparison.md).
+
+The daily profile uses eager CUDA launches. After the November 24 upstream sync, captured
+graphs passed the previously failing seeded sampling check but missed one four-client
+inventory reply. Eager execution passed every inventory turn. See the
+[N1X comparison](../../docs/gb10/20261124-changelog.md#cuda-graph-replay).
+The endpoint becomes available after the model loads and warmup completes.

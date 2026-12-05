@@ -23,7 +23,7 @@ The comparison is between two Infernix configurations on the same N1X. Basalt wa
 
 ## Reproduction
 
-Use the local merged image and mounted artifacts described in the [N1X serving guide](../../docs/serving.md#hc4-w4dense-with-dflash2-on-n1x-under-wslc). Start one benchmark container, wait for its listening log, run both passes, then stop it before starting the other width. Node.js v22.23.4 ran the [client](long-prefill.mjs). Its trial argument is zero-based. The CSV numbers passes from one.
+Use the local merged image and mounted artifacts described in the [N1X serving guide](README.md#hc4-w4dense-with-dflash2-on-n1x-under-wslc). Start one benchmark container, wait for its listening log, run both passes, then stop it before starting the other width. Node.js v22.23.4 ran the [client](long-prefill.mjs). Its trial argument is zero-based. The CSV numbers passes from one.
 
 ```powershell
 $width = 4096  # repeat the block with 8192

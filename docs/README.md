@@ -7,6 +7,7 @@ run the CLI or HTTP server.
 
 | Document | Purpose |
 |---|---|
+| [Native Windows setup](../README.md#native-windows-arm64-build-on-n1x) | build and run on NVIDIA RTX Spark N1X |
 | [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, MTP, and common runtime options |
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, and tool calls |
 | [Qwen3.8-Flash-Next](qwen3_8-flash-next.md) | requirements, conversion (recipes A and B, the GSQ-RCO IQ3_S GGUF import), recommended flags, the n-gram table in RAM, measured speed and quality of the offloaded-expert model |
@@ -22,7 +23,7 @@ The executable `--help` output is the exact source for command-line option spell
 
 ## Model artifacts
 
-The [project README](../README.md#models) lists every supported model with its Hugging Face
+The [project README](../README.md#supported-models) lists every supported model with its Hugging Face
 repository and the Qwen3.8-Flash-Next n-gram volumes. [`model-cards/`](../model-cards/) holds the
 versioned source of each repository's model card.
 

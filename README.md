@@ -1,8 +1,6 @@
 # Infernix
 
-A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA DGX Spark** (`NVIDIA GB10`, `sm_121a`, 128 GB unified LPDDR5X, 64-bit Linux `aarch64`), based on [Infernix](https://github.com/Wallawalla47) and [NInfer](https://github.com/Neroued/ninfer).
-
-The N1X supports a [native Windows ARM64 build](#native-windows-arm64-build-on-n1x). For WSLC, see [N1X setup and serving](docs/serving.md#hc4-w4dense-with-dflash2-on-n1x-under-wslc) and [benchmark history](bench/n1x/README.md).
+A from-scratch C++20/CUDA single-GPU inference engine tuned for **NVIDIA RTX Spark N1X** and built for **native Windows ARM64** with CUDA 13.5 and the `sm_121a` GPU target. Based on [Infernix](https://github.com/Wallawalla47) and [NInfer](https://github.com/Neroued/ninfer).
 
 ## Features
 
@@ -26,17 +24,6 @@ Other `.infernix` artifacts for **Qwen3.5**, **Qwen3.6**, and **Qwen3.8** can be
 
 ## Quick Start
 
-### Prerequisites
-
-Ubuntu 24.04 LTS (`aarch64`), CUDA 13.0, GCC 13.3:
-
-```bash
-sudo apt-get update && sudo apt-get install -y \
-  build-essential cmake ninja-build pkg-config \
-  libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
-  libcurl4-openssl-dev
-```
-
 ### Native Windows ARM64 build on N1X
 
 Use the ARM64 Native Tools Command Prompt for Visual Studio with the ARM64 MSVC toolset,
@@ -55,76 +42,31 @@ The server takes Windows paths for the model shards, template and n-gram file. G
 first `.infernix` file as the model argument and keep its `.part-*` files in the same
 directory.
 
-This is the tested FastQ-RHT16 launch in the same command prompt. It serves four lanes
-on loopback with a 262,144-token per-request limit.
+### Start a model
 
-```bat
-set "MODEL_DIR=%USERPROFILE%\models\Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16"
-set "INFERNIX_EXPERTS_ON_GPU=1"
-set "INFERNIX_DRAFT_EXPERT_PRUNE=0.10"
-build-win-arm64\apps\infernix-serve.exe "%MODEL_DIR%\Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix" ^
-  --model-id infernix-fastq --chat-template tools/chat_templates/qwen3_8.jinja ^
-  --expert-a4-activations --spec mtp --draft-tokens auto --lm-head-draft ^
-  --ngram-volume "%MODEL_DIR%\Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram" ^
-  --ngram-residency volume --ngram-cache-mib 256 --ngram-draft-tokens 31 --ngram-min-match 8 ^
-  --kv-dtype k8v4 --max-context 262144 --kv-capacity 524288 --fast-path preemption ^
-  --host-context-mib 256 --max-concurrency 4 --prefill-chunk 16384 --pending-timeout-ms 300000 ^
-  --preserve-thinking --restore-tool-reasoning --reasoning-effort medium --reasoning-loop conclude ^
-  --tolerant-tool-calls --default-max-tokens 32768 --ram-free-mib 2048 --host 127.0.0.1 --port 18002
-```
-
-From PowerShell 7, launch Qwen4-35B-A3B with the dependency PATH set as above:
+From PowerShell 7 with the arm64-windows dependency directory and CUDA bin directory on PATH, run one of these launchers from the repository root.
 
 ```powershell
 .\tools\run_qwen4_35b.ps1
+.\tools\run_qwen38_fn.ps1
 ```
 
-The coding profile serves `infernix-fastq` at `http://127.0.0.1:18002/v1` with DFlash2 and xhigh reasoning using the bundled Qwen4 template. The launcher reads the target and companion from their named directories under `~/models`. Use `-Backend mtp` for the built-in drafter, `-DraftPath` for a different companion location, or `-ModelDirectory` for the target directory. Run `.\tools\run_qwen38_fn.ps1` for the native Qwen3.8 Flash-Next MTP profile. The Qwen4 profile allows 262,144 tokens per request; the [paired throughput comparison](docs/gb10/20261204-changelog.md) measured prompts through 10,240 tokens.
+Run one launcher at a time. Both default to `http://127.0.0.1:18002/v1` and advertise `infernix-fastq`. The Qwen4 launcher defaults to the DFlash2 companion and xhigh reasoning. The Qwen3.8 Flash-Next launcher defaults to built-in MTP and medium reasoning. Both use model directories under `~\models` and allow up to 262,144 tokens per request. Use `-ModelDirectory`, `-Port` or `-ModelId` to override the defaults. See [native serving](docs/serving.md#native-windows-arm64-serving-on-n1x) for setup and health checks.
 
-### Build
+## Qwen4-35B-A3B performance on RTX Spark N1X
 
-```bash
-cmake -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121a
-ninja -C build-native -j "$(nproc)" infernix-serve infernix_bench
-```
+These are observed native DFlash2 serving sessions. Both snapshots had one request running and none waiting. The ECO-Silent + Energy Saver session reported 15–25 W, with 65–75 W measured at the wall. The last 10 requests had different cache-hit rates and batch sizes, so these snapshots describe the workloads observed under each profile.
 
-> [`Dockerfile`](Dockerfile) is untested; native host builds are recommended.
+| Power profile | Window | Requests completed in session | TTFT | Cached | Prefill (tok/s) | Decode (tok/s) | Batch | DFlash2 acceptance | Accepted per round | N-gram acceptance | N-gram rounds |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Performance Boost | Session | 237 | 1.6 s | 95.1% | 3,530 | 106.0 | 1.14 | 59.0% | 1.65 | 78.0% | 3,441 |
+| Performance Boost | Last 10 | 237 | 2.0 s | 96.1% | 4,310 | 149.6 | 1.40 | 57.4% | 1.66 | 78.9% | 205 |
+| ECO-Silent + Energy Saver | Session | 256 | 1.6 s | 94.9% | 3,560 | 106.9 | 1.14 | 58.8% | 1.64 | 78.2% | 3,664 |
+| ECO-Silent + Energy Saver | Last 10 | 256 | 1.6 s | 89.5% | 3,760 | 108.9 | 1.16 | 55.5% | 1.42 | 84.7% | 112 |
 
-### Run
-
-Start the server with any `.infernix` artifact:
-
-```bash
-./build-native/apps/infernix-serve /path/to/model.infernix \
-  --chat-template tools/chat_templates/qwen3_8.jinja \
-  --host 0.0.0.0 --port 8000
-```
-
-Or launch the `Qwen3.8-Flash-Next` (`FastQ-RHT16`) or `Qwen4-35B-A3B` (`FastQ-RHT16`) preset via [`tools/run_server.sh`](tools/run_server.sh) or [`tools/run_qwen4_35b.sh`](tools/run_qwen4_35b.sh):
-
-```bash
-./tools/run_server.sh fastq
-./tools/run_qwen4_35b.sh
-SPEC_BACKEND=dflash2 ./tools/run_qwen4_35b.sh
-```
-
-See [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md) and [HTTP Serving](docs/serving.md) for concurrency queueing (`--pending-timeout-ms`, `--max-pending-requests`), PLE cache sizing (`--ngram-cache-mib`), and `INFERNIX_DRAFT_EXPERT_PRUNE`.
-
-## Performance Snapshot (`NVIDIA GB10`)
-
-Measured on `Qwen3.8-Flash-Next` (`FastQ-RHT16`, `int8` KV cache, `68.8 GiB` GPU weights, `~14–16s` startup):
-
-| Benchmark | Result |
-|---|---|
-| **`llama-benchy` (`pp2048 tg128 @ d0`, `c1 / c2 / c4`)** | `107.2` / `155.1` / `220.0 tok/s` |
-| **Greedy decode (`c1`, real prompts, MTP)** | `101.6–122.5 tok/s` (`76.9–82.0%` acceptance) |
-| **`262K` NIAH Gate (`2048` needles)** | **PASS (`2048/2048`)** at `163.4–365.6 tok/s` |
-| **`tool-eval-bench` (`HC4-W4Dense`)** | **99 / 100** (`68` passed, `0` partial, `1` failed) |
+See the [paired throughput comparison](docs/gb10/20261204-changelog.md) for tests with prompts through 10,240 tokens.
 
 ## Documentation
-
-Notice: Correct documentation for DGX Spark is in progress. Join the [Discord channel](https://discord.gg/4c5ZJ8rjtw) if you have a question.
-
 
 **User Guides**
 - [CLI Guide](docs/cli.md)
@@ -135,14 +77,14 @@ Notice: Correct documentation for DGX Spark is in progress. Join the [Discord ch
 
 **Engineering & Architecture**
 - [Performance Overview](docs/performance.md)
-- [GB10 Optimization Roadmap](docs/gb10_roadmap.md)
+- [Upstream optimization roadmap](docs/gb10_roadmap.md)
 - [Engine Architecture](docs/maintainer/engine-architecture.md)
 - [Numerical Acceptance Policy](docs/maintainer/model-quality.md)
 - [Documentation Map](docs/README.md)
 
 ## Credits
 
-- **[Infernix](https://github.com/Wallawalla47)** ([Wallawalla47](https://github.com/Wallawalla47)) — base engine, `.infernix` v3 container, hybrid prefix cache, and `Qwen3.8-Flash-Next`
+- **[Infernix](https://github.com/Wallawalla47)** ([Wallawalla47](https://github.com/Wallawalla47)) — base engine, `.infernix` v3 artifact format, hybrid prefix cache, and `Qwen3.8-Flash-Next`
 - **[NInfer](https://github.com/Neroued/ninfer)** ([Neroued](https://github.com/Neroued)) — original C++/CUDA engine and artifact architecture
 - **[Strata](https://github.com/Niko1221/Strata)** ([Niko1221](https://github.com/Niko1221)) — single-GPU `Qwen3.8-Flash-Next` execution
 - [IST-DASLab](https://github.com/IST-DASLab) (`llmq`), HyperQuant, Four Over Six, the Qwen team, and NVIDIA
