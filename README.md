@@ -76,10 +76,10 @@ build-win-arm64\apps\infernix-serve.exe "%MODEL_DIR%\Qwen3.8-Flash-Next-NVIDIA-F
 From PowerShell 7, launch Qwen4-35B-A3B with the dependency PATH set as above:
 
 ```powershell
-.\tools\run_native_fastq.ps1
+.\tools\run_qwen4_35b.ps1
 ```
 
-The coding profile serves `infernix-fastq` at `http://127.0.0.1:18002/v1` with DFlash2 and xhigh reasoning using the bundled Qwen4 template. The launcher reads the target and companion from their named directories under `~/models`. Use `-Backend mtp` for the built-in drafter, `-DraftPath` for a different companion location, or `-ModelDirectory` for the target directory. Pointing `-ModelDirectory` at the Qwen3.8 Flash-Next directory above selects its MTP profile. The Qwen4 profile allows 262,144 tokens per request; the [paired throughput comparison](docs/gb10/20261204-changelog.md) measured prompts through 10,240 tokens.
+The coding profile serves `infernix-fastq` at `http://127.0.0.1:18002/v1` with DFlash2 and xhigh reasoning using the bundled Qwen4 template. The launcher reads the target and companion from their named directories under `~/models`. Use `-Backend mtp` for the built-in drafter, `-DraftPath` for a different companion location, or `-ModelDirectory` for the target directory. Run `.\tools\run_qwen38_fn.ps1` for the native Qwen3.8 Flash-Next MTP profile. The Qwen4 profile allows 262,144 tokens per request; the [paired throughput comparison](docs/gb10/20261204-changelog.md) measured prompts through 10,240 tokens.
 
 ### Build
 
