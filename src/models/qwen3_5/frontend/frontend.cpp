@@ -1340,9 +1340,12 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     return OutputSession(impl_->tokenizer, impl_->markers, std::move(policy), output,
                          prompt.data_->starts_in_reasoning, thinking,
                          impl_->thinking_control_tokens, std::move(tool_contract),
-                         std::move(matcher), prompt.data_->continuation_content, combined);
+                         std::move(matcher), prompt.data_->continuation_content, combined,
+                         constraint.has_value());
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }
+
+frontend::OutputMarkerTokens Frontend::output_markers() const noexcept { return impl_->markers; }
 
 } // namespace infernix::models::qwen3_5

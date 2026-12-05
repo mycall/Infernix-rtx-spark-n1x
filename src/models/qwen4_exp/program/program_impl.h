@@ -1179,6 +1179,12 @@ public:
         draft_min_logprob_ = options_.draft_min_p > 0.0 ? std::log(options_.draft_min_p)
                                                         : -std::numeric_limits<double>::infinity();
         dflash2_rows_ = static_cast<std::int32_t>(temporary_switches::integer("INFERNIX_TMP_DFLASH2_ROWS", 4, 2, 8));
+        // TEMPORARY (INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0): the A/B arm that keeps the approximate screened head
+        // on the reasoning -> content boundary (the behaviour before 2026-12-04).
+        screened_turn_boundary_ =
+            temporary_switches::integer("INFERNIX_TMP_SCREENED_TURN_BOUNDARY", 1, 0, 1) != 0;
+        // TEMPORARY (INFERNIX_TMP_SCREENED_VERIFY=0): the A/B arm that also screens verification rounds.
+        screened_verify_exact_ = temporary_switches::integer("INFERNIX_TMP_SCREENED_VERIFY", 1, 0, 1) != 0;
         sampled_drafts_ = options_.sampled_mtp_drafts && plan_.mtp && max_width_ > 1 &&
                           sparse_acceptance(plan_.token_domain, max_width_, plan_.lanes);
         if (options_.sampled_mtp_drafts && plan_.mtp && !sampled_drafts_) {
@@ -1191,6 +1197,7 @@ public:
                                  sparse_acceptance(plan_.token_domain, max_width_, plan_.lanes);
         walk_step_tokens_ = walk_step_tokens_from_environment();
         dflash_process_calibration_.reset();
+        dflash_sampled_process_calibration_.reset_sampled();
         screened_head_ = options_.screened_lm_head;
         if (screened_head_ && !parameters_.output_head_screen) {
             throw std::logic_error("Qwen4Exp: screened-lm-head needs the LM head's bound screen");
@@ -2083,7 +2090,6 @@ public:
         lane.next_call = 0;
         clear_prompt_uses(lane);
         lane.mtp_policy_rounds = 0;
-        lane.dflash_calibration = dflash_process_calibration_;
         if (max_width_ > 1) {
             if (options_.ngram_draft_tokens > 0) {
                 init_cross_boundaries(data.ngram_boundaries);
@@ -2119,6 +2125,9 @@ public:
             lane.speculative.accepted_per_position.assign(static_cast<std::size_t>(max_width_ - 1), 0);
         }
         lane.sampling       = q.sampling;
+        lane.dflash_calibration = (sampled_dflash_drafts_ && lane.sampling.temperature > 0.0F)
+                                      ? dflash_sampled_process_calibration_
+                                      : dflash_process_calibration_;
         lane.mtp_cumulative.reset((sampled_drafts_ && lane.sampling.temperature > 0.0F) ? kMtpSampledCumulativeBase
                                                                                        : kMtpCumulativeBase);
         if (lane.sampling.temperature > 0.0F) {
@@ -3730,7 +3739,8 @@ public:
         const auto keys = c_.num_hidden_layers * c_.moe.experts;
         expert_cache::ExpertStateLoad load;
         SeedSource source = SeedSource::None;
-        if (options_.expert_cache) {
+        // Resident experts size no frames: there is no cache to seed, and a saved state's ranking would only be read.
+        if (options_.expert_cache && !options_.device_experts) {
             if (!options_.expert_state.empty()) {
                 load = expert_cache::load_expert_state(options_.expert_state, options_.expert_state_identity, keys);
             }
@@ -3918,7 +3928,9 @@ private:
     // The frames' warm start from the saved state or the calibrated order; returns how many experts
     // it loaded.
     std::uint32_t warm_start_frames(const expert_cache::ExpertStateLoad& load, SeedSource source) {
-        if (!options_.expert_cache) { return 0; }
+        // With the experts resident on the device no frames exist, so there is no cache to warm-start (and the
+        // messages below would describe a pool that is never sized).
+        if (!options_.expert_cache || options_.device_experts) { return 0; }
         if (source == SeedSource::None) {
             diagnostic(!options_.expert_seed ? "expert cache: --expert-state off, so it starts empty and fills as requests arrive"
                                              : "expert cache: no saved state yet, so it starts empty and fills as requests arrive");
@@ -5552,6 +5564,25 @@ private:
     // most ops::kScreenedHeadMaxColumns wide.
     [[nodiscard]] bool screened_round(std::span<const std::uint32_t> lanes, std::int32_t columns) const {
         if (!screened_head_ || c_.lossless || columns > ops::kScreenedHeadMaxColumns) { return false; }
+        // The screened head is approximate: the exact head's top row can lie outside the screen's candidates. It
+        // must not choose the token that starts an answer — a request's first generated token, and the token after
+        // the chat template's reasoning close (the reasoning -> content/tool-call boundary) — where a missed row
+        // showed up as a whitespace run (2026-12-04). TEMPORARY (INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0): the old
+        // behaviour, for the A/B.
+        if (screened_turn_boundary_) {
+            for (const std::uint32_t lane : lanes) {
+                const Lane& row = lanes_[lane];
+                const std::int32_t previous = row.history.empty() ? -1 : row.history.back();
+                if (screened_boundary_round(row.state_tokens, row.prompt_tokens, previous,
+                                            options_.reasoning_close_token)) {
+                    return false;
+                }
+            }
+        }
+        // A verification round commits draft tokens: the screen's approximate logits can accept a draft the exact
+        // head would reject (the true top row outside the screen's candidate rows), so drafts are verified by the
+        // exact head. Plain decode (one column) keeps the screen.
+        if (screened_verify_exact_ && columns > 1) { return false; }
         constexpr std::int32_t kMaxRescored = ops::ScreenedHeadPolicy{}.rescored;
         for (std::size_t b = 0; b < lanes.size(); ++b) {
             const Lane& lane              = lanes_[lanes[b]];
@@ -6623,7 +6654,10 @@ private:
                     const auto verified = static_cast<std::uint32_t>(nn);
                     const auto taken    = static_cast<std::uint32_t>(neural_A);
                     lane.dflash_calibration.observe(confidences, verified, taken, kAcceptanceWeight);
-                    dflash_process_calibration_.observe(confidences, verified, taken, kAcceptanceWeight);
+                    const bool row_dflash_sampled =
+                        sampled_dflash_drafts_ && lane.sampling.temperature > 0.0F;
+                    (row_dflash_sampled ? dflash_sampled_process_calibration_ : dflash_process_calibration_)
+                        .observe(confidences, verified, taken, kAcceptanceWeight);
                 }
                 if (stitched_ngram_[b] && n > nn) {
                     const std::uint64_t sn = n - nn;
@@ -8509,6 +8543,7 @@ private:
     // Draft-only. Dense8 DFlash2 auto, ABBA x5: struct 1.0168x (4/5), conv 1.0089x (4/5); MTP's
     // per-position acceptance learned the same way was flat (0.9985x / 0.9961x) and starts from its prior.
     runtime::speculative::DraftCalibration dflash_process_calibration_;
+    runtime::speculative::DraftCalibration dflash_sampled_process_calibration_;
     // Draft-length policy: acceptance prior and EWMA weight, and the cost of each draft column in
     // plain rounds (warm tg512 on the 5090: W = 3, 4, 5 rounds took 1.84, 2.13 and 2.54 plain
     // rounds, design 19.2; re-measured 2026-10-10 at 1.61-1.79, 1.89-2.11 and 2.42-2.53 between 8 %
@@ -8591,6 +8626,12 @@ private:
     // rows (DFlash2 at C = 2: +28 % decode; with shared calibrated width up to kMultiRowMaxDrafts at C = 3..4,
     // multi-row rounds verify one DFlash2 proposal across all active rows instead of falling back to W = 1).
     std::int32_t dflash2_rows_ = 4;
+    // The screened head stays off the first token after the reasoning close (and a request's first):
+    // INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0 turns the rule off (A/B).
+    bool screened_turn_boundary_ = true;
+    // Verification rounds (a draft chain, columns > 1) use the exact head: INFERNIX_TMP_SCREENED_VERIFY=0
+    // restores the screened head there (A/B).
+    bool screened_verify_exact_ = true;
     std::array<float, kMaximumConcurrency> mtp_cumulative_threshold_{};
     // A fixed draft length's cut: log(--spec-min-p), -inf without one (every draft verified).
     double draft_min_logprob_ = 0.0;
