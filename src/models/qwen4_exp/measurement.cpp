@@ -49,6 +49,8 @@ std::string prefill_signature(const Model& model) {
                {"exact_experts", t.exact_experts},
                {"lossless", t.lossless},
                {"design_reference", t.design_reference}};
+    // Reconstructing a recurrent prefix traverses the core once per pass.
+    if (t.loop_passes > 1) { facts["loop_passes"] = t.loop_passes; }
     if (config.vision) {
         const auto& v   = *config.vision;
         facts["vision"] = {
@@ -60,7 +62,7 @@ std::string prefill_signature(const Model& model) {
     // measured for that work; the optional MTP/DFlash2/proposal weights a draft call reads do not
     // change the baseline's applicability.
     for (const auto& weight : model.weight_data()) {
-        if (weight.name.starts_with("text/") || weight.name.starts_with("vision/")) {
+        if (weight.name.starts_with("text/") || weight.name.starts_with("vision/") || weight.name.starts_with("loop/")) {
             weights.push_back(&weight);
         }
     }

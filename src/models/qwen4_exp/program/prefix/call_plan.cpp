@@ -54,6 +54,24 @@ double seconds_of(std::uint32_t frontier, std::span<const std::uint32_t> ends, c
 
 } // namespace
 
+std::vector<std::uint32_t> replay_ends(std::span<const WideCall> calls, std::uint32_t frontier,
+                                       std::uint32_t target) {
+    std::vector<std::uint32_t> ends;
+    if (frontier >= target) { return ends; }
+    const auto singles_until = [&](std::uint32_t position) {
+        while (frontier < position) { ends.push_back(++frontier); }
+    };
+    for (const WideCall call : calls) {
+        if (call.end <= frontier) { continue; }
+        if (call.begin >= target) { break; }
+        singles_until(call.begin);
+        frontier = std::min(call.end, target);
+        ends.push_back(frontier);
+    }
+    singles_until(target);
+    return ends;
+}
+
 CallPlan plan_calls(std::uint32_t frontier, std::uint32_t prompt_tokens, std::uint32_t chunk,
                     std::span<const pc::PlannedTap> taps, const CallCost& cost) {
     if (chunk == 0 || frontier >= prompt_tokens) {

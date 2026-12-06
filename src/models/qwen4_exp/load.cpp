@@ -96,6 +96,60 @@ private:
     std::map<std::string, WeightId, std::less<>> ids_;
 };
 
+// The released A3B overlay has no active projection LoRAs. Its only operands
+// are the workspace entry and the four trained sparse-attention mixers.
+LoopWeights bind_loop(Bindings& bindings) {
+    constexpr std::uint64_t width = 4 * 2048, rank = 128, slots = 7;
+    auto parameter = [&](const std::string& name, Shape shape) {
+        return bindings.direct(name, std::move(shape), QType::FP32);
+    };
+    auto gate = [&](const std::string& name) -> LoopGateWeights {
+        return {parameter(name, {width}), parameter(name + "_pass", {slots, width}),
+                parameter(name + "_remaining", {slots, width})};
+    };
+    const std::string prefix = "loop/entry/";
+    LoopWeights out;
+    out.entry = {parameter(prefix + "state_norm", {width}), parameter(prefix + "anchor_norm", {width}),
+                 parameter(prefix + "down", {rank, 2 * width}), parameter(prefix + "up", {width, rank}),
+                 gate(prefix + "state_gate"), gate(prefix + "mix_gate")};
+    for (std::size_t i = 0; i < out.mixers.size(); ++i) {
+        const auto mixer = "loop/layers/" + std::to_string(15 + 4 * i) + "/mixer/";
+        out.mixers[i] = {parameter(mixer + "norm", {width}), parameter(mixer + "down", {rank, width}),
+                         parameter(mixer + "up", {width, rank}), gate(mixer + "kappa"), gate(mixer + "gamma")};
+    }
+    return out;
+}
+
+void configure_loop(const artifact::Directory& directory, TextConfig& text, const LoadOptions& options) {
+    using artifact::Json;
+    if (!directory.companion || directory.components.size() != 1 || !directory.components.contains("loop") ||
+        directory.bindings.size() != 46 || !directory.uses.empty()) {
+        throw ArtifactError("expected the standalone step-40 loop component with 46 FP32 parameters");
+    }
+    const auto& config = directory.component("loop").config;
+    const Json expected = {{"architectures", {"Qwen4ExpLoopAdapter"}}, {"core_layers", {12, 28}},
+                           {"passes", 3}, {"gate_slots", 7}, {"trained_passes", 3},
+                           {"entry_rank", 128}, {"mixer_rank", 128}, {"mixer_layers", {15, 19, 23, 27}},
+                           {"hc_count", 4}, {"hidden_size", 2048}, {"delta_scale", "rms_match"},
+                           {"checkpoint_sha256", "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f"}};
+    if (config != expected) { throw ArtifactError("unsupported Qwen4 loop adapter configuration or checkpoint"); }
+    if (text.hidden_size != 2048 || text.hc.streams != 4 || text.num_hidden_layers != 40 || text.ple.layer >= 12) {
+        throw ArtifactError("the loop adapter requires the Qwen4-35B-A3B target geometry");
+    }
+    for (std::size_t i = 0; i < text.layer_types.size(); ++i) {
+        if (text.layer_types[i] != (i % 4 == 3 ? MixerKind::Attention : MixerKind::Gdn)) {
+            throw ArtifactError("the loop adapter requires the Qwen4-35B-A3B mixer schedule");
+        }
+    }
+    text.loop_passes = options.loop_passes.value_or(3);
+    if (text.loop_passes < 1 || text.loop_passes > 3) { throw ArtifactError("--loop-passes must be 1, 2 or 3"); }
+    if (text.loop_passes > 1 && (options.lossless || options.reference)) {
+        throw ArtifactError("multi-pass loop execution has no lossless or design-reference route");
+    }
+    text.attention_layers += 4 * (text.loop_passes - 1);
+    text.gdn_layers += 12 * (text.loop_passes - 1);
+}
+
 HyperConnectionWeights bind_hc(Bindings& b, const TextConfig& c, const std::string& prefix,
                                bool combine) {
     const std::uint64_t width = c.residual_width(), rank = c.hc.rank;
@@ -423,6 +477,9 @@ struct LoadPlan::Impl {
     std::unique_ptr<artifact::Reader> draft_reader;
     std::optional<artifact::MaterializationPlan> draft_materialization;
     std::size_t draft_first = 0;
+    std::unique_ptr<artifact::Reader> loop_reader;
+    std::optional<artifact::MaterializationPlan> loop_materialization;
+    std::size_t loop_first = 0;
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -452,6 +509,7 @@ bool LoadPlan::has_output_head_screen() const { return impl_->weights.output_hea
 
 std::uint64_t LoadPlan::device_bytes() const {
     return impl_->materialization.device_capacity_bytes +
+           (impl_->loop_materialization ? impl_->loop_materialization->device_capacity_bytes : 0) +
            (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0);
 }
 
@@ -491,6 +549,13 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
+    if (!options.loop_adapter.empty()) {
+        out->loop_reader = std::make_unique<artifact::Reader>(options.loop_adapter);
+        configure_loop(out->loop_reader->directory(), out->config.text, options);
+        out->info.loop_artifact_id = out->loop_reader->artifact_id();
+    } else if (options.loop_passes) {
+        throw ArtifactError("--loop-passes requires --loop-adapter");
+    }
     if (options.dflash2() && options.purpose == EnginePurpose::Generation) {
         out->draft_reader   = std::make_unique<artifact::Reader>(options.draft_model);
         out->config.dflash2 = parse_dflash2_config(out->draft_reader->directory(), out->config.text);
@@ -701,6 +766,17 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         for (auto& weight : draft.weights) { out->pending.push_back(std::move(weight)); }
         out->draft_materialization = std::move(draft_binder).finish();
     }
+    if (out->loop_reader) {
+        artifact::Binder loop_binder(*out->loop_reader);
+        out->loop_first = out->pending.size();
+        Bindings loop(loop_binder, out->loop_first);
+        LoopWeights weights = bind_loop(loop);
+        if (out->config.text.loop_passes > 1) {
+            out->weights.loop = weights;
+            for (auto& weight : loop.weights) { out->pending.push_back(std::move(weight)); }
+            out->loop_materialization = std::move(loop_binder).finish();
+        }
+    }
     out->materialization = std::move(binder).finish();
     if (out->weights.vision && options.overlay_vision()) {
         out->vision_overlay = vision_overlay_layout(*out->weights.vision, out->pending, out->materialization);
@@ -717,13 +793,36 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
 Model::Model(Config config, LoadOptions options, TextWeights weights, std::vector<BoundWeight> bound,
              std::vector<ExpertBank> banks, FrontendResources resources, InstanceInfo info,
              std::optional<qwen3_5::VisionOverlayAssets> overlay_vision, artifact::MaterializedArtifact backing,
-             std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing)
-    : backing_(std::move(backing)), draft_backing_(std::move(draft_backing)), expert_store_(std::move(expert_store)),
+             std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing,
+             std::optional<artifact::MaterializedArtifact> loop_backing)
+    : backing_(std::move(backing)), draft_backing_(std::move(draft_backing)), loop_backing_(std::move(loop_backing)),
+      expert_store_(std::move(expert_store)),
       config_(std::move(config)), options_(options),
       weights_(std::move(weights)), bound_(std::move(bound)), banks_(std::move(banks)),
       resources_(std::move(resources)), info_(std::move(info)), overlay_vision_(std::move(overlay_vision)) {}
 
 Model::~Model() = default;
+
+artifact::MaterializationStats Model::storage_stats() const noexcept {
+    auto total = backing_.stats();
+    for (const auto* companion : {&draft_backing_, &loop_backing_}) {
+        if (!*companion) { continue; }
+        const auto& s = (*companion)->stats();
+        total.file_bytes += s.file_bytes;
+        total.read_bytes += s.read_bytes;
+        total.h2d_bytes += s.h2d_bytes;
+        total.device_capacity_bytes += s.device_capacity_bytes;
+        total.retained_host_bytes += s.retained_host_bytes;
+        total.owned_value_bytes += s.owned_value_bytes;
+        total.pinned_bytes += s.pinned_bytes;
+        total.peak_staging_bytes = std::max(total.peak_staging_bytes, s.peak_staging_bytes);
+        total.device_object_count += s.device_object_count;
+        total.host_object_count += s.host_object_count;
+        total.pinned_object_count += s.pinned_object_count;
+        total.upload_seconds += s.upload_seconds;
+    }
+    return total;
+}
 
 std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                          const StartupObserver* observer) {
@@ -747,6 +846,10 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         draft_backing = artifact::materialize(*data->draft_reader, std::move(*data->draft_materialization), device,
                                               &draft_observer);
     }
+    std::optional<artifact::MaterializedArtifact> loop_backing;
+    if (data->loop_materialization) {
+        loop_backing = artifact::materialize(*data->loop_reader, std::move(*data->loop_materialization), device, observer);
+    }
     std::vector<BoundWeight> bound;
     bound.reserve(data->pending.size());
     for (std::size_t i = 0; i < data->pending.size(); ++i) {
@@ -755,7 +858,9 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         weight.name   = item.reference.name;
         weight.policy = item.policy;
         if (item.reference.residency != Residency::Values) {
-            weight.view = artifact::bind_view(item.reference, draft_backing && i >= data->draft_first ? *draft_backing : backing);
+            const auto& source = loop_backing && i >= data->loop_first ? *loop_backing :
+                                 draft_backing && i >= data->draft_first ? *draft_backing : backing;
+            weight.view = artifact::bind_view(item.reference, source);
         } else {
             weight.view.shape = item.reference.shape;
         }
@@ -859,7 +964,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                             std::move(data->weights), std::move(bound),
                                             std::move(banks), std::move(data->resources),
                                             std::move(data->info), std::move(overlay), std::move(backing),
-                                            std::move(store), std::move(draft_backing)));
+                                            std::move(store), std::move(draft_backing), std::move(loop_backing)));
 }
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions options,

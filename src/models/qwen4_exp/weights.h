@@ -6,6 +6,7 @@
 #include "core/weight_view.h"
 #include "infernix/ops/linear.h"
 
+#include <array>
 #include <cstddef>
 #include <limits>
 #include <optional>
@@ -130,7 +131,27 @@ struct VisionWeights {
     WeightId merger_fc1, merger_fc1_bias, merger_fc2, merger_fc2_bias;
 };
 
+struct LoopGateWeights {
+    WeightId base, pass, remaining;
+};
+
+struct LoopEntryWeights {
+    WeightId state_norm, anchor_norm, down, up;
+    LoopGateWeights state_gate, mix_gate;
+};
+
+struct LoopMixerWeights {
+    WeightId norm, down, up;
+    LoopGateWeights kappa, gamma;
+};
+
+struct LoopWeights {
+    LoopEntryWeights entry;
+    std::array<LoopMixerWeights, 4> mixers;
+};
+
 struct TextWeights {
+    std::optional<LoopWeights> loop;
     WeightId token_embedding; // BF16, pinned host memory
     WeightId output_head;
     // The converter's 2-bit copy of output_head (screen/output_head, q2_g64_fp16 [V, H]), bound for the

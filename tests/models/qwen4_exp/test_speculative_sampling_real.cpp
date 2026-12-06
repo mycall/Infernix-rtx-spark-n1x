@@ -30,6 +30,9 @@
 //
 //   infernix_qwen4_exp_speculative_sampling_real_test [--greedy-only] [--trials N] [--tokens G]
 //                                                     [--concurrency C]
+//   --invariance compares identical greedy and seeded requests under plain, MTP and the
+//   provided DFlash2 backend, including multi-row decode, prefix restore and partial acceptance.
+//   INFERNIX_QWEN4_LOOP_ADAPTER and --loop-passes select the same trained target in every arm.
 //
 // N = 2000, G = 8, C = 8 by default. Each request has its own seed, so batching does not change an
 // arm's distribution, but only one-row rounds (two-row with a pairs fast path) draft: rounds of more
@@ -183,6 +186,8 @@ struct Setup {
     const char* artifact       = nullptr;
     const char* ngram          = nullptr;
     const char* drafter        = nullptr;
+    const char* loop_adapter   = nullptr;
+    std::optional<std::uint32_t> loop_passes;
     bool expert_a4_activations = false;
     bool lm_head_draft         = false;
     bool auto_draft            = false;
@@ -196,6 +201,8 @@ enum class Drafts { None, MtpOneHot, MtpSampled, DFlash2TextHead, DFlash2Proposa
 infernix::EngineOptions engine_options(const Setup& setup, Drafts drafts, std::uint32_t concurrency) {
     infernix::EngineOptions options;
     options.artifact_path = setup.artifact;
+    if (setup.loop_adapter != nullptr) { options.loop_adapter = setup.loop_adapter; }
+    options.loop_passes = setup.loop_passes;
     if (setup.ngram != nullptr) { options.ngram_volume_path = setup.ngram; }
     options.max_context           = 4096;
     const char* kv                = std::getenv("INFERNIX_QWEN4_KV");
@@ -361,6 +368,58 @@ struct Reference {
     Tokens prompt;
 };
 
+int invariance(const Setup& setup, std::uint32_t output_tokens) {
+    int failures = 0;
+    std::vector<Tokens> reference;
+    for (const auto backend : {Drafts::None, Drafts::MtpOneHot, Drafts::DFlash2TextHead}) {
+        if (backend == Drafts::DFlash2TextHead && !setup.drafter) { continue; }
+        const char* name = backend == Drafts::None ? "plain" : backend == Drafts::MtpOneHot ? "MTP" : "DFlash2";
+        std::printf("== %s exact target parity\n", name);
+        auto opts = engine_options(setup, backend, 2);
+        opts.fast_paths = false;
+        opts.prefill_chunk = 512;
+        opts.kv_capacity = infernix::KvCapacityPolicy::explicit_capacity(4608);
+        opts.context_cache.host_capacity_bytes = 2ULL << 30;
+        infernix::Engine engine(std::move(opts));
+        std::vector<Tokens> prompts{engine.tokenize_text(kGreedyPrompts[0]), synthetic_tokens(1400, 23)};
+        const auto suffix = engine.tokenize_text(kPrompt);
+        prompts[1].insert(prompts[1].end(), suffix.begin(), suffix.end());
+        const auto run = [&](std::size_t i, bool reuse) {
+            return engine.submit(engine.prepare_tokens(prompts[i]),
+                                 request(i == 0 ? 0.0F : 1.0F, 109 + i, output_tokens, reuse));
+        };
+        bool partial = false;
+        for (std::size_t i = 0; i < prompts.size(); ++i) {
+            const auto result = run(i, false).wait();
+            failures += check(result.generated_token_ids.size() == output_tokens, "isolated request completed");
+            if (backend == Drafts::None) { reference.push_back(result.generated_token_ids); }
+            else {
+                failures += check(result.generated_token_ids == reference[i],
+                                  "isolated equals plain (" + first_difference(result.generated_token_ids, reference[i]) + ")");
+                print_acceptance(result.speculative);
+                for (const auto& round : result.speculative.round_steps) {
+                    partial |= round.accepted > 0 && round.accepted < round.drafted;
+                }
+            }
+        }
+        if (backend != Drafts::None) { failures += check(partial, "rejected tail after an accepted draft"); }
+        // Capture a tap in the shared prefix by running a sibling with a different suffix.
+        Tokens sibling(prompts[1].begin(), prompts[1].begin() + 1400);
+        sibling.insert(sibling.end(), prompts[0].begin(), prompts[0].end());
+        (void)engine.generate(engine.prepare_tokens(sibling), request(0.0F, 0, 8, true));
+        auto short_request = run(0, false);
+        auto cached_request = run(1, true);
+        const auto a = short_request.wait();
+        const auto b = cached_request.wait();
+        failures += check(a.generated_token_ids == reference[0], "concurrent greedy request equals isolated plain");
+        failures += check(b.reused_prompt_tokens > 0, "sampled request restored cached state");
+        failures += check(b.generated_token_ids == reference[1],
+                          "concurrent cached sampled request equals isolated plain (" +
+                              first_difference(b.generated_token_ids, reference[1]) + ")");
+    }
+    return failures;
+}
+
 // MTP 4 with one-hot drafts (the positive control) and with sampled drafts, one lane each so every
 // round drafts.
 int mtp(const Setup& setup, const Reference& ref, bool greedy_only, std::uint32_t trials, std::uint32_t tokens,
@@ -519,15 +578,18 @@ int main(int argc, char** argv) {
     setup.artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     setup.drafter  = std::getenv("INFERNIX_QWEN4_DFLASH2");
     setup.ngram    = std::getenv("INFERNIX_QWEN4_NGRAM");
+    setup.loop_adapter = std::getenv("INFERNIX_QWEN4_LOOP_ADAPTER");
     if (setup.artifact == nullptr || *setup.artifact == '\0') {
         std::printf("SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n");
         return 77;
     }
-    bool greedy_only     = false;
+    bool greedy_only = false, test_invariance = false;
     std::uint32_t trials = 2000, tokens = 8, concurrency = 8;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--greedy-only") { greedy_only = true; }
+        if (arg == "--invariance") { test_invariance = true; }
+        if (arg == "--loop-passes" && i + 1 < argc) { setup.loop_passes = static_cast<std::uint32_t>(std::stoul(argv[++i])); }
         if (arg == "--expert-a4-activations") { setup.expert_a4_activations = true; }
         if (arg == "--lm-head-draft") { setup.lm_head_draft = true; }
         if (arg == "--auto-draft") { setup.auto_draft = true; }
@@ -541,6 +603,7 @@ int main(int argc, char** argv) {
         if (arg == "--tokens" && i + 1 < argc) { tokens = static_cast<std::uint32_t>(std::max(2UL, std::stoul(argv[++i]))); }
     }
     try {
+        if (test_invariance) { return invariance(setup, tokens) == 0 ? 0 : 1; }
         int failures       = 0;
         const double alpha = 1e-3 / static_cast<double>(tokens + 1); // per test of each family
         const std::uint32_t half = trials / 2;                       // the DFlash2 arms' size

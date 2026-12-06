@@ -35,6 +35,8 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--port"},
     ServeOptionArity{"--api-key"},
     ServeOptionArity{"--model-id"},
+    ServeOptionArity{"--loop-adapter"},
+    ServeOptionArity{"--loop-passes"},
     ServeOptionArity{"--lora"},
     ServeOptionArity{"--ablate"},
     ServeOptionArity{"--ngram-volume"},
@@ -536,6 +538,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                     drafts' probabilities favour (Qwen3.5/3.6:\n"
            "                                     where qualified, else the fastest fixed\n"
            "                                     length)\n"
+           "  --loop-adapter FILE       Qwen4-35B-A3B recurrent adapter companion\n"
+           "  --loop-passes N           core passes, 1 to 3 (adapter default 3)\n"
            "  --draft-model FILE         Qwen3.8-Flash-Next dflash2 (or auto): the DFlash2\n"
            "                             drafter's companion artifact (Qwen3.5/3.6 artifacts\n"
            "                             bundle theirs)\n"
@@ -730,6 +734,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (options.model_id_override->empty()) {
                 throw std::invalid_argument("--model-id must not be empty");
             }
+        } else if (arg == "--loop-adapter") {
+            options.loop_adapter = require_value("--loop-adapter");
+        } else if (arg == "--loop-passes") {
+            options.loop_passes = parse_nonnegative_int(require_value("--loop-passes"), "loop-passes");
         } else if (arg == "--lora") {
             options.lora_path = require_value("--lora");
         } else if (arg == "--ablate") {
@@ -1254,6 +1262,8 @@ infernix::EngineOptions to_engine_options(const ServeOptions& options) {
     infernix::EngineOptions engine_options;
     engine_options.artifact_path                = options.artifact_path;
     engine_options.lora_path                    = options.lora_path;
+    engine_options.loop_adapter                 = options.loop_adapter;
+    engine_options.loop_passes                  = options.loop_passes;
     engine_options.ablate_sidecar_path          = options.ablate_sidecar_path;
     engine_options.chat_template_path           = options.chat_template_path;
     engine_options.ngram_volume_path            = options.ngram_volume_path;

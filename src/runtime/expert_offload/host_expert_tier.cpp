@@ -539,7 +539,7 @@ void HostExpertTier::begin_round(std::uint32_t allowance) {
     std::vector<expert_cache::Landing> landings;
     for (std::uint32_t t = 0; t < count; ++t) {
         Ticket& ticket = tickets_[t];
-        round_ticket_of_key_[ticket.key] = 0;
+        std::atomic_ref(round_ticket_of_key_[ticket.key]).store(0, std::memory_order_relaxed);
         // A copied unpinned record is not admitted: its key keeps the unpinned record.
         if (ticket.state.load(std::memory_order_acquire) == 1 && !ticket.resident && !ticket.recycled &&
             ticket.copy_from == nullptr) {
@@ -607,7 +607,7 @@ std::uint32_t HostExpertTier::new_ticket(std::uint32_t key, std::int32_t fetch) 
     ticket.bytes     = nullptr;
     ticket.done.store(false, std::memory_order_relaxed);
     ticket.status.store(0, std::memory_order_relaxed);
-    round_ticket_of_key_[key] = t + 1;
+    ticket.cpu_readers = fetch < 0 ? 1U : 0U;
     if (const std::int32_t slot = tier_.slot_of(key); slot >= 0) { // already in RAM: nothing to read
         ticket.slot     = static_cast<std::uint32_t>(slot);
         ticket.bytes    = slot_bytes(ticket.slot);
@@ -726,11 +726,24 @@ void HostExpertTier::stream_release(std::int32_t slot) {
 
 std::uint32_t HostExpertTier::demand(int layer, int expert) noexcept {
     const std::uint32_t key = this->key(static_cast<std::uint32_t>(layer), static_cast<std::uint32_t>(expert));
-    if (const std::uint32_t known = round_ticket_of_key_[key]; known != 0) { return known - 1; }
-    const std::uint32_t t = new_ticket(key, -1);
-    if (t == kNoTicket || tickets_[t].resident) { return t; }
+    std::uint32_t t;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        std::atomic_ref latest(round_ticket_of_key_[key]);
+        if (const std::uint32_t known = latest.load(std::memory_order_acquire); known != 0) {
+            Ticket& old = tickets_[known - 1];
+            if (old.fetch == -1 && !old.recycled) {
+                // Pin a retained landing again under take_slot's mutex before it can be recycled.
+                // A fetch ticket's independent GPU completion can release its slot at any time.
+                ++old.cpu_readers;
+                old.done.store(false, std::memory_order_relaxed);
+                return known - 1;
+            }
+        }
+        t = new_ticket(key, -1);
+        if (t == kNoTicket) { return t; }
+        latest.store(t + 1, std::memory_order_release);
+        if (tickets_[t].resident) { return t; }
         if (!agent_failure_.empty()) { // nothing will read it
             fail_ticket(t);
             return t;
@@ -902,7 +915,9 @@ bool HostExpertTier::landed(std::uint32_t t) const noexcept {
 }
 
 void HostExpertTier::done(std::uint32_t t) noexcept {
-    if (t < ticket_capacity_) { tickets_[t].done.store(true, std::memory_order_release); }
+    if (t < ticket_capacity_ && --tickets_[t].cpu_readers == 0) {
+        tickets_[t].done.store(true, std::memory_order_release);
+    }
 }
 
 void HostExpertTier::agent_loop() {
@@ -1049,7 +1064,7 @@ void HostExpertTier::agent_loop() {
                         Ticket& ticket = tickets_[t];
                         ticket.fetch    = static_cast<std::int32_t>(i);
                         fetch_ticket[i] = t;
-                        round_ticket_of_key_[k] = t + 1;
+                        std::atomic_ref(round_ticket_of_key_[k]).store(t + 1, std::memory_order_release);
                         const std::uint32_t state = ticket.state.load(std::memory_order_acquire);
                         if (state == 1) {
                             fetch->land(static_cast<std::uint32_t>(i), slot_bytes(ticket.slot));
@@ -1065,6 +1080,7 @@ void HostExpertTier::agent_loop() {
                         fetch_failed = true;
                         break;
                     }
+                    std::atomic_ref(round_ticket_of_key_[k]).store(t + 1, std::memory_order_release);
                     fetch_ticket[i] = t;
                     if (tickets_[t].resident) {
                         fetch->land(static_cast<std::uint32_t>(i), tickets_[t].bytes);
@@ -1088,7 +1104,8 @@ void HostExpertTier::agent_loop() {
                     const auto next = static_cast<std::uint32_t>(request.layer) + 1;
                     for (std::uint32_t e = 0; e < store_.experts() && ahead.size() < options_.ahead; ++e) {
                         const std::uint32_t k = key(next, e);
-                        if (round_ticket_of_key_[k] != 0 || tier_.slot_of(k) >= 0) { continue; }
+                        if (std::atomic_ref(round_ticket_of_key_[k]).load(std::memory_order_relaxed) != 0 ||
+                            tier_.slot_of(k) >= 0) { continue; }
                         const std::uint32_t t = new_ahead_ticket(k);
                         if (t == kNoTicket) { break; }
                         ahead_of_key[k] = t + 1;

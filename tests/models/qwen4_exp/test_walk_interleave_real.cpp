@@ -9,8 +9,9 @@
 
 #include "infernix/engine.h"
 
-#include <atomic>
+#include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -81,14 +82,20 @@ public:
         if (timing.generated_tokens > generated_) {
             generated_ = timing.generated_tokens;
             times_.push_back(Clock::now());
+            changed_.notify_all();
         }
     }
     void tool_call(infernix::ToolCallDelta) override {}
 
     void publish(infernix::OutputDelta) override {}
-    [[nodiscard]] std::uint32_t generated() const {
+    void finished() {
         const std::lock_guard<std::mutex> lock(mutex_);
-        return generated_;
+        finished_ = true;
+        changed_.notify_all();
+    }
+    void wait_for_tokens(std::uint32_t count) {
+        std::unique_lock lock(mutex_);
+        changed_.wait(lock, [&] { return generated_ >= count || finished_; });
     }
     // When the first token was committed (the prompt's prefill had ended).
     [[nodiscard]] std::optional<Clock::time_point> first() const {
@@ -105,9 +112,23 @@ public:
 
 private:
     mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    bool finished_ = false;
     std::vector<Clock::time_point> times_;
     std::uint32_t generated_ = 0;
 };
+
+void check_ids(const char* name, const std::optional<std::vector<infernix::TokenId>>& paired,
+               const std::vector<infernix::TokenId>& solo) {
+    if (paired && *paired != solo) {
+        const auto [p, s] = std::mismatch(paired->begin(), paired->end(), solo.begin(), solo.end());
+        const auto token = static_cast<std::size_t>(p - paired->begin());
+        std::printf("%s first difference at output %zu (zero-based), paired id %d, solo id %d, lengths %zu/%zu\n",
+                    name, token, p == paired->end() ? -1 : static_cast<int>(*p),
+                    s == solo.end() ? -1 : static_cast<int>(*s), paired->size(), solo.size());
+    }
+    check(paired && *paired == solo, std::string("the ") + name + " request's ids equal its solo run");
+}
 
 // A greedy request streamed into `line` with live timings.
 std::vector<infernix::TokenId> observed(infernix::Engine& engine, infernix::PreparedPrompt prompt,
@@ -121,8 +142,13 @@ std::vector<infernix::TokenId> observed(infernix::Engine& engine, infernix::Prep
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const bool short_repeat = argc > 1 && std::string(argv[1]) == "--short-repeat";
+    if (argc != (short_repeat ? 2 : 1)) {
+        std::fprintf(stderr, "usage: %s [--short-repeat]\n", argv[0]);
+        return 1;
+    }
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
@@ -134,6 +160,7 @@ int main() {
         std::vector<std::string> diagnostics;
         infernix::EngineOptions options;
         options.artifact_path = artifact;
+        if (const char* loop = std::getenv("INFERNIX_QWEN4_LOOP_ADAPTER")) { options.loop_adapter = loop; }
         if (ngram != nullptr) { options.ngram_volume_path = ngram; }
         options.max_context     = 12288;
         options.max_concurrency = 2;
@@ -147,12 +174,25 @@ int main() {
         // Solo equality is the exact route's contract (model-quality.md §6.1): the default route's
         // q8-sliced-k and gdn-conv-fused fast paths couple a request to its round.
         options.fast_paths = false;
+        if (const char* trace = std::getenv("INFERNIX_QWEN4_ROUTE_TRACE")) { options.route_trace_path = trace; }
         options.diagnostic_observer.callback = [&](const infernix::Diagnostic& d) {
             const std::lock_guard<std::mutex> lock(diagnostics_mutex);
             diagnostics.push_back(d.message);
             std::printf("  [engine] %s\n", d.message.c_str());
         };
         infernix::Engine engine(options);
+
+        if (short_repeat) {
+            // The first observed difference preceded walk admission. Repeating just these requests
+            // keeps their prefill and decode widths fixed while the expert records change locations.
+            const auto first = engine.generate(engine.prepare(story()), greedy(16)).generated_token_ids;
+            check(first.size() >= 8, "the short request reaches the walk admission boundary");
+            for (int repeat = 1; repeat <= 2; ++repeat) {
+                const auto next = engine.generate(engine.prepare(story()), greedy(16)).generated_token_ids;
+                check_ids("repeated short", next, first);
+            }
+            return failures != 0;
+        }
 
         const std::vector<infernix::TokenId> long_prompt = engine.tokenize_text(reports(260));
         std::printf("long prompt: %zu tokens\n", long_prompt.size());
@@ -168,8 +208,9 @@ int main() {
             try {
                 story_ids = observed(engine, engine.prepare(story()), kStoryTokens, story_line);
             } catch (const std::exception& error) { story_error = error.what(); }
+            story_line.finished();
         });
-        while (story_line.generated() < 8 && story_error.empty()) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+        story_line.wait_for_tokens(8);
         const auto admitted = Clock::now();
         try {
             answer_ids = observed(engine, engine.prepare_tokens(long_prompt), kAnswerTokens, answer_line);
@@ -181,7 +222,8 @@ int main() {
         check(first.has_value(), "the walked request committed tokens");
         if (first) {
             const std::size_t during = story_line.between(admitted, *first);
-            std::printf("decode commits during the long prefill: %zu (%.1f s)\n", during,
+            const std::size_t before = story_line.between(Clock::time_point::min(), admitted);
+            std::printf("decode commits before long prompt admission: %zu; during long prefill: %zu (%.1f s)\n", before, during,
                         std::chrono::duration<double>(*first - admitted).count());
             check(during > 0, "the other lane decoded while the long prompt prefilled");
         }
@@ -197,8 +239,8 @@ int main() {
         // Each request alone (the prefix cache is off, so both prefill in full again).
         const auto story_alone  = engine.generate(engine.prepare(story()), greedy(kStoryTokens)).generated_token_ids;
         const auto answer_alone = engine.generate(engine.prepare_tokens(long_prompt), greedy(kAnswerTokens)).generated_token_ids;
-        check(story_ids && *story_ids == story_alone, "the decoding request's ids equal its solo run");
-        check(answer_ids && *answer_ids == answer_alone, "the walked request's ids equal its solo run");
+        check_ids("decoding", story_ids, story_alone);
+        check_ids("walked", answer_ids, answer_alone);
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());
         return 1;

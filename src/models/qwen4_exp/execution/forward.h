@@ -12,6 +12,7 @@
 #include "core/tensor.h"
 #include "models/qwen4_exp/expert_offload.h"
 #include "models/qwen4_exp/execution/parameters.h"
+#include "models/qwen4_exp/execution/loop_visits.h"
 #include "models/qwen4_exp/execution/activation_scan.h"
 #include "models/qwen4_exp/execution/fast_path_flags.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
@@ -317,7 +318,8 @@ public:
     // chunk are the same.
     void begin_call(const ForwardBatch& batch, const Tensor* logits);
     void embed(const ForwardBatch& batch, Tensor& residual);
-    void layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap = nullptr,
+    void enter_loop_visit(std::uint32_t visit, Tensor& residual, Tensor& anchor, Tensor& previous);
+    void layer(std::uint32_t visit, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap = nullptr,
                const Tensor* pre_norm = nullptr, const Tensor* next_norm_weight = nullptr,
                Tensor* next_norm_out = nullptr);
     // layer() in two halves, for a walk whose MoE runs once over several chunks' columns (every
@@ -452,6 +454,9 @@ private:
     // (prefill chunks, forced tokens), so decode and verification rounds keep their routes whatever their
     // column count.
     [[nodiscard]] ops::LinearRoutes dense_routes() const noexcept;
+    [[nodiscard]] bool invariant_a3b_call() const noexcept;
+    [[nodiscard]] std::int32_t hc_group_width(const HyperConnectionParameters& p, std::int32_t columns) const noexcept;
+    void project_target(const Tensor& x, const LinearParameters& p, Tensor& out, cudaStream_t stream);
 
     const Parameters& parameters_;
     const TextConfig& config_;
@@ -470,6 +475,7 @@ private:
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;
     bool eager_chunk_ = false;
+    bool recurrent_prefill_ = false;
     // A gated call's layer routing on the host: the dispatch offsets (pinned I32 [2 (E + 1)]: the
     // layer's, then the copy-ahead's guess of the next layer's), the event that lands them, the
     // per-expert columns and CPU marks derived from them, the columns the CPU split prices (those

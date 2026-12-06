@@ -29,6 +29,11 @@ infernix_add_test(infernix_qwen4_exp_ngram_volume_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_volume.cpp"
   LIBRARIES infernix_model_runtime)
 
+# Check the production loop schedule and its boundary states against an independent FP64 reference.
+infernix_add_op_test(infernix_qwen4_exp_loop_schedule_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loop_schedule.cpp"
+  LIBRARIES infernix_model_runtime)
+
 # The forward pass on the real artifact (INFERNIX_QWEN4_ARTIFACT) against the FP64 reference.
 infernix_add_test(infernix_qwen4_exp_forward_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_forward_real.cpp"
@@ -174,6 +179,12 @@ infernix_add_test(infernix_qwen4_exp_preemption_real_test
   LIBRARIES infernix_engine)
 set_tests_properties(infernix_qwen4_exp_preemption_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
+add_test(NAME infernix_qwen4_exp_prompt_preemption_real_test
+  COMMAND infernix_qwen4_exp_preemption_real_test --prompt-interleave)
+set_tests_properties(infernix_qwen4_exp_prompt_preemption_real_test PROPERTIES
+  ENVIRONMENT "INFERNIX_TMP_DECODE_SHARE=1;INFERNIX_TMP_DECODE_SHARE_MIN_TOKENS=0"
+  SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+
 # The MTP draft round's host policy (program/mtp_gating.h): the cumulative cut and the executed-draft-
 # step count the round's cost fit is fed, and the copy-versus-chain choice that lets a truncated MTP
 # round still verify the n-gram proposal it declined before the drafter ran. Host only.
@@ -188,6 +199,11 @@ infernix_add_test(infernix_qwen4_exp_speculative_sampling_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_sampling_real.cpp"
   LIBRARIES infernix_engine)
 set_tests_properties(infernix_qwen4_exp_speculative_sampling_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+
+add_test(NAME infernix_qwen4_exp_request_invariance_real_test
+  COMMAND infernix_qwen4_exp_speculative_sampling_real_test --invariance --tokens 64)
+set_tests_properties(infernix_qwen4_exp_request_invariance_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
 infernix_add_test(infernix_qwen4_exp_decide_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decide_real.cpp"

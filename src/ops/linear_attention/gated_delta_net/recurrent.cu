@@ -180,13 +180,14 @@ void launch_replay_fold_fixed(const GdnReplayRecords& records,
         (reinterpret_cast<std::uintptr_t>(records.value.data) & 15U) == 0U) {
         const dim3 grid(static_cast<unsigned>(Geometry::kValueHeads * kFoldTiles),
                         static_cast<unsigned>(active_rows),
-                        static_cast<unsigned>(Geometry::kLayers));
+                        static_cast<unsigned>(records.spec.layers));
         const dim3 block(kWarpSize, kFoldWarps, 1);
         recurrent_fold_kernel<Geometry, State><<<grid, block, 0, stream>>>(access);
     } else {
+        static_assert(kFoldStateTiles == kStateDim / kBlockDv);
         const dim3 grid(static_cast<unsigned>(Geometry::kValueHeads),
                         static_cast<unsigned>(active_rows),
-                        static_cast<unsigned>(Geometry::kLayers * (kStateDim / kBlockDv)));
+                        static_cast<unsigned>(records.spec.layers * kFoldStateTiles));
         const dim3 block(kWarpSize, kNumWarps, 1);
         recurrent_fold_fallback_kernel<Geometry, State><<<grid, block, 0, stream>>>(access);
     }
@@ -200,13 +201,6 @@ void launch_replay_fold_geometry(const GdnReplayRecords& records, LinearAttentio
     with_state_type(states.recurrent_layer0, [&]<class State>() {
         launch_replay_fold_fixed<Geometry, State>(records, states, rows, device_rows, active_rows, stream);
     });
-}
-
-template <class Geometry>
-bool matches_fold_geometry(const GdnReplayRecords& records) {
-    return records.spec.layers == Geometry::kLayers && records.spec.qk_heads == Geometry::kQkHeads &&
-           records.spec.value_heads == Geometry::kValueHeads &&
-           records.spec.conv_channels == Geometry::kConvChannels;
 }
 
 } // namespace
@@ -384,17 +378,13 @@ namespace {
 void launch_replay_fold_any(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                             const GdnReplayFoldKernelRows& rows, const GdnReplayFoldDeviceRows* device_rows,
                             std::int32_t active_rows, cudaStream_t stream) {
-    if (matches_fold_geometry<FoldGeometry48x48>(records)) {
-        return launch_replay_fold_geometry<FoldGeometry48x48>(records, states, rows, device_rows, active_rows, stream);
-    }
-    if (matches_fold_geometry<FoldGeometry30x32>(records)) {
-        return launch_replay_fold_geometry<FoldGeometry30x32>(records, states, rows, device_rows, active_rows, stream);
-    }
-    if (matches_fold_geometry<FoldGeometry36x48>(records)) {
-        return launch_replay_fold_geometry<FoldGeometry36x48>(records, states, rows, device_rows, active_rows, stream);
-    }
-    if (matches_fold_geometry<FoldGeometry36x64>(records)) {
-        return launch_replay_fold_geometry<FoldGeometry36x64>(records, states, rows, device_rows, active_rows, stream);
+    switch (records.spec.value_heads) {
+    case 32:
+        return launch_replay_fold_geometry<FoldGeometry<32>>(records, states, rows, device_rows, active_rows, stream);
+    case 48:
+        return launch_replay_fold_geometry<FoldGeometry<48>>(records, states, rows, device_rows, active_rows, stream);
+    case 64:
+        return launch_replay_fold_geometry<FoldGeometry<64>>(records, states, rows, device_rows, active_rows, stream);
     }
     throw std::invalid_argument("GDN replay fold launcher received an unregistered geometry");
 }

@@ -79,6 +79,49 @@ std::vector<float> initial_recurrent_values(std::size_t elements, std::uint32_t 
     return values;
 }
 
+// Evaluate one value dimension's complete 128-element state vector directly from the stored
+// records, independently of the GPU's per-token reference and its reduction/normalization code.
+bool agrees_with_f64(std::span<const float> actual, std::span<const std::uint16_t> keys,
+                     std::span<const std::uint16_t> values, std::span<const std::uint32_t> gates,
+                     int value_heads, int width, int capacity, int layer, int row, int commit,
+                     std::uint32_t seed) {
+    const int head = (layer + row) % value_heads;
+    const int key_head = head / (value_heads / kQkHeads);
+    const int dv = (13 * layer + row) % kStateDim;
+    const std::size_t state_base = (head * kStateDim + dv) * kStateDim;
+    std::array<double, kStateDim> state;
+    state.fill(signed_pattern(seed + 500009U + layer * 227U + row * 43U, 0.01F));
+    if (state_base == 0) { state[0] = -0.0; }
+    for (int t = 0; t < commit; ++t) {
+        const auto column = (static_cast<std::size_t>(layer) * capacity + row) * width + t;
+        const auto kh = column * kQkHeads + key_head;
+        const auto vh = column * value_heads + head;
+        std::array<double, kStateDim> key;
+        double norm2 = 1e-6;
+        for (int i = 0; i < kStateDim; ++i) {
+            key[i] = bf16_to_f32(keys[kh * kStateDim + i]);
+            norm2 += key[i] * key[i];
+        }
+        const double norm = std::sqrt(norm2);
+        const double alpha = std::exp(static_cast<double>(std::bit_cast<float>(gates[2 * vh])));
+        const double beta = std::bit_cast<float>(gates[2 * vh + 1]);
+        double prediction = 0;
+        for (int i = 0; i < kStateDim; ++i) {
+            key[i] /= norm;
+            state[i] *= alpha;
+            prediction += state[i] * key[i];
+        }
+        const double delta = beta * (bf16_to_f32(values[vh * kStateDim + dv]) - prediction);
+        for (int i = 0; i < kStateDim; ++i) { state[i] += delta * key[i]; }
+    }
+    for (int i = 0; i < kStateDim; ++i) {
+        if (!(std::abs(actual[state_base + i] - state[i]) <= 1e-7 + 2e-5 * std::abs(state[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::vector<std::int32_t> selected_slots(std::int32_t rows) {
     if (rows == 1) { return {2}; }
     std::vector<std::int32_t> slots{10, 2, 8, 0, 6, 4, 9, 1};
@@ -467,6 +510,13 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
                             recurrent_slot_bytes) != 0) {
                 std::cerr << "fold recurrent state differs from Nth snapshot" << suffix
                           << " layer=" << layer << " row=" << row << "\n";
+                return failures + 1;
+            }
+            if (commits[row] > 0 &&
+                !agrees_with_f64(actual_recurrent, key_records, value_records, gate_records,
+                                 profile.value_heads, width, record_capacity, layer, row, commits[row], seed)) {
+                std::cerr << "fold recurrent state differs from FP64 recurrence" << suffix
+                          << " layer=" << layer << " row=" << row << '\n';
                 return failures + 1;
             }
 
@@ -1053,11 +1103,18 @@ int run_test(int argc, char** argv) {
         std::cout << (failures == 0 ? "OK" : "FAIL") << " ngram gdn_replay_fold\n";
         return failures == 0 ? 0 : 1;
     }
-    if (argc != 1) {
-        std::cerr << "usage: infernix_gdn_replay_fold_test [--ngram-only|--wide-only [--width W] "
+    const bool loop_only = argc == 2 && std::string_view(argv[1]) == "--loop-visits";
+    if (argc != 1 && !loop_only) {
+        std::cerr << "usage: infernix_gdn_replay_fold_test [--loop-visits|--ngram-only|--wide-only [--width W] "
                      "[--layers L] [--batched]]\n";
         return 2;
     }
+    // The A3B adapter's two- and three-pass schedules share weights but have 42 or 54
+    // independent recurrent histories. Cover both fold kernels and both row-binding routes.
+    failures += run_case({42, 32, 8192}, 2, 1, {2}, 3001U, false, 0, true);
+    failures += run_case({54, 32, 8192}, 8, 2, {3, 7}, 3002U, false, 16, true);
+    failures += run_case({54, 32, 8192}, 17, 1, {17}, 3003U, true);
+    if (loop_only) { return failures == 0 ? 0 : 1; }
     failures += run_case({48, 48, 10240}, 2, 1, {2}, 1801U, true);
     failures += run_case({48, 48, 10240}, 3, 4, {0, 1, 2, 3}, 1811U);
     failures += run_case({48, 48, 10240}, 6, 8, {0, 1, 2, 3, 6, 4, 1, 5}, 1821U);

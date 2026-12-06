@@ -87,6 +87,8 @@ constexpr std::array kCliOptions{
     CliOption{"--ngram-volume"},
     CliOption{"--ngram-residency"},
     CliOption{"--ngram-cache-mib"},
+    CliOption{"--loop-adapter"},
+    CliOption{"--loop-passes"},
     CliOption{"--lora"},
     CliOption{"--ablate"},
     CliOption{"--expert-state"},
@@ -341,6 +343,8 @@ std::string usage_text(const char* argv0) {
            "                                   and verifies as many as the drafts'\n"
            "                                   probabilities favour (Qwen3.5/3.6: where\n"
            "                                   qualified, else the fastest fixed length)\n"
+           "  --loop-adapter FILE       Qwen4-35B-A3B recurrent adapter companion\n"
+           "  --loop-passes N           core passes, 1 to 3 (adapter default 3)\n"
            "  --draft-model FILE       Qwen3.8-Flash-Next dflash2 (or auto): the DFlash2\n"
            "                           drafter's companion artifact (Qwen3.5/3.6 artifacts\n"
            "                           bundle theirs)\n"
@@ -440,6 +444,10 @@ Options parse_options(int argc, char** argv) {
             options.ngram_residency = parse_ngram_residency(value(arg));
         } else if (arg == "--ngram-cache-mib") {
             options.ngram_cache_bytes = parse_u64(value(arg), "ngram-cache-mib") << 20;
+        } else if (arg == "--loop-adapter") {
+            options.loop_adapter = value(arg);
+        } else if (arg == "--loop-passes") {
+            options.loop_passes = parse_u32(value(arg), "loop-passes");
         } else if (arg == "--lora") {
             options.lora_path = value(arg);
         } else if (arg == "--ablate") {

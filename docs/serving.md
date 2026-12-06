@@ -61,6 +61,20 @@ Run one launcher at a time from the repository root in PowerShell 7.
 | Qwen4-35B-A3B FastQ-RHT16 | [run_qwen4_35b.ps1](../tools/run_qwen4_35b.ps1) | DFlash2 companion |
 | Qwen3.8 Flash-Next FastQ-RHT16 | [run_qwen38_fn.ps1](../tools/run_qwen38_fn.ps1) | Built-in MTP |
 
+For the trained Qwen4-35B-A3B step-40 adapter, convert the pinned checkpoint to a v3 companion once. The converter reads the local target's geometry and writes the FP32 entry and four mixers. In the converter's Python 3.11 environment, run these commands from the repository root.
+
+```powershell
+$base = "$HOME/models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix"
+$loopDir = "$HOME/models/Looped-Qwen4-35B-A3B"
+$adapter = "$loopDir/Qwen4-35B-A3B-step40-loop.infernix"
+python -m tools.convert --model $base --components loop --recipe loop_adapter --source "loop=$loopDir/ckpt_best.safetensors" --out $adapter --name Qwen4-35B-A3B-step40-loop --device cpu
+.\tools\run_qwen4_35b.ps1 -LoopAdapter $adapter
+```
+
+The launcher defaults to DFlash2 and the adapter's three passes. Select `-LoopPasses 1` for stock execution with the sidecar attached. Use `-Backend plain` for target-only decoding, or `-Backend mtp -NgramDraftTokens 0` for the bundled MTP head alone. Each mode uses the same PLE volume. `-Reproducible` selects deterministic execution with A16 expert inputs. The CLI and server accept `--loop-adapter FILE` and `--loop-passes 1|2|3`.
+
+Three passes use the 40 stored blocks for 72 visits and keep 18 attention and 54 recurrent histories per sequence. Persistent prefix snapshots include the adapter identity and pass count. The native N1X ECO Mode comparison covers startup memory, checked request sizes, draft acceptance and wall time. [Measurements](gb10/20261205-changelog.md)
+
 After the server logs that it is listening, check it from a second PowerShell window.
 
 ```powershell

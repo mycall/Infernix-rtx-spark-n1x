@@ -191,6 +191,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         return load;
     };
     auto plan = models::qwen4_exp::plan_load(reader, qwen4_load(false));
+    if (!options.loop_adapter.empty()) {
+        const auto& t = plan.config().text;
+        report(options, DiagnosticLevel::Info,
+               "Qwen4 loop adapter: " + std::to_string(t.loop_passes) + " pass(es), " +
+               std::to_string(t.attention_layers) + " attention and " + std::to_string(t.gdn_layers) +
+               " recurrent visits (" + options.loop_adapter.filename().string() + ")");
+    }
     // The RAM ledger (design §19.3.7): the experts take what the reserve and every other planned
     // allocation leave, before anything is pinned or read. It is planned below with the Program's options.
     auto vram = open_vram_budget_source(device.device);
@@ -778,13 +785,18 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
         // A DFlash2 drafter's ring rides in every snapshot: it belongs to that companion artifact.
-        if (const auto& draft = instance->model->info().draft_artifact_id) {
-            signature += ";draft=";
-            for (const std::byte byte : *draft) {
+        auto add_identity = [&](std::string_view name, const artifact::ArtifactId& id) {
+            signature += name;
+            for (const std::byte byte : id) {
                 constexpr char kHex[] = "0123456789abcdef";
                 signature += kHex[std::to_integer<unsigned>(byte) >> 4U];
                 signature += kHex[std::to_integer<unsigned>(byte) & 15U];
             }
+        };
+        if (const auto& draft = instance->model->info().draft_artifact_id) { add_identity(";draft=", *draft); }
+        if (const auto& loop = instance->model->info().loop_artifact_id) {
+            add_identity(";loop=", *loop);
+            signature += ";passes=" + std::to_string(instance->model->config().text.loop_passes);
         }
         const models::qwen4_exp::PrefixCachePersistence loaded = instance->program->attach_prefix_cache_file(
             file, hybrid_cache_fingerprint(options, signature), options.startup_observer);

@@ -5,6 +5,13 @@
 namespace infernix::ops::detail::gated_delta_net {
 
 inline constexpr std::int32_t kStateDim = 128;
+// The wide replay fold launches eight value-dimension tiles per layer in grid.z.
+inline constexpr std::int32_t kFoldStateTiles = 8;
+inline constexpr std::int32_t kMaxFoldLayers = 65535 / kFoldStateTiles;
+
+[[nodiscard]] constexpr bool supports_replay_heads(std::int32_t qk_heads, std::int32_t value_heads) noexcept {
+    return qk_heads == 16 && (value_heads == 32 || value_heads == 48 || value_heads == 64);
+}
 
 [[nodiscard]] constexpr bool are_head_counts_valid(std::int64_t qk_heads,
                                                    std::int64_t value_heads) noexcept {

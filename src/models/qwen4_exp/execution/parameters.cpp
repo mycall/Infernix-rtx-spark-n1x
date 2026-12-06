@@ -1,6 +1,7 @@
 #include "models/qwen4_exp/execution/parameters.h"
 
 #include "core/weight_view.h"
+#include "models/qwen4_exp/execution/loop_execution.h"
 
 #include <array>
 #include <limits>
@@ -320,6 +321,9 @@ Parameters::Parameters(const Model& source) : model(source) {
     }
     if (w.output_head_screen.valid()) { output_head_screen = prepare.linear({w.output_head_screen}).weight; }
     final_mixer     = prepare.hc(w.final_mixer);
+    if (c.loop_passes > 1) {
+        loop = prepare_loop_passes(c, w.loop.value(), [&](WeightId id) { return prepare.tensor(id); });
+    }
 
     const auto banks = source.expert_banks();
     if (banks.size() != w.layers.size()) { throw std::logic_error("Qwen4Exp: one expert bank per layer"); }

@@ -610,22 +610,13 @@ __device__ __forceinline__ __nv_bfloat16 conv_column(const ConvChannel& ch, __nv
     return __float2bfloat16_rn(silu(acc));
 }
 
-template <int Layers, int QkHeads, int ValueHeads, int ConvChannels>
+template <int ValueHeads>
 struct FoldGeometry {
-    static constexpr int kLayers       = Layers;
-    static constexpr int kQkHeads      = QkHeads;
+    static constexpr int kQkHeads      = 16;
     static constexpr int kValueHeads   = ValueHeads;
-    static constexpr int kConvChannels = ConvChannels;
-    static_assert(ValueHeads % QkHeads == 0);
-    static_assert(ConvChannels % 128 == 0);
+    static constexpr int kConvChannels = kStateDim * (2 * kQkHeads + ValueHeads);
+    static_assert(supports_replay_heads(kQkHeads, ValueHeads));
 };
-
-using FoldGeometry48x48 = FoldGeometry<48, 16, 48, 10240>;
-using FoldGeometry30x32 = FoldGeometry<30, 16, 32, 8192>;
-// Qwen3.8-Flash-Next: 36 GDN layers with the 48x48 head and channel geometry.
-using FoldGeometry36x48 = FoldGeometry<36, 16, 48, 10240>;
-// Qwen3.5-122B-A10B: 36 GDN layers, 64 value heads (group 4), 12,288 conv channels.
-using FoldGeometry36x64 = FoldGeometry<36, 16, 64, 12288>;
 
 template <class Geometry, class State>
 struct FoldAccess {

@@ -8,6 +8,7 @@
 //       [--dump-from P] [TOKENS --dump-logits OUT.bin [--chunk N] [--kv KV] [--dump-from P]]...
 //   infernix_qwen4_exp_forward_real_test TOKENS --cpu-columns [--kv KV]
 //   infernix_qwen4_exp_forward_real_test TOKENS --decode-widths [--kv KV]
+//   infernix_qwen4_exp_forward_real_test TOKENS --recurrent-widths [--kv KV]
 //   infernix_qwen4_exp_forward_real_test TOKENS --screened-heads [--kv KV]
 //
 // KV is a KV-cache storage: bf16 (default), int8, fp8, nvfp4 or k8v4.
@@ -21,6 +22,8 @@
 // bit for bit (check_cpu_columns). With --decode-widths it checks that a decode row's bits do not
 // depend on how many rows share the call, 1 to 8, in every block and the logits
 // (check_decode_widths).
+// With --recurrent-widths it teacher-forces one history at every direct-recurrence width and
+// compares all vocabulary logits at every position with single-token updates.
 // TOKENS is a comma-separated id list, or @FILE holding ids separated by commas or whitespace; the
 // options after a TOKENS apply to it. With --dump-logits the test scores the text teacher-forced
 // instead: it prefills it in chunks of N (default 256) with FP32 logits at every position, writes
@@ -39,6 +42,8 @@
 // every token at the last position. It writes the prefill logits of the last position (FP32) for
 // comparison with the reference.
 
+#include "loop_feature_oracle.h"
+#include "models/qwen4_exp/execution/loop_visits.h"
 #include "artifact/reader.h"
 #include "kv_cache_storage.h"
 #include "core/device.h"
@@ -344,9 +349,15 @@ void run_call(Harness& harness, DeviceContext& device, const q4::execution::Forw
     DeviceBuffer backing(static_cast<std::size_t>(c.residual_width()) * batch.ids.ne[0] * 2);
     Tensor residual(backing.p, DType::BF16, {static_cast<std::int32_t>(c.residual_width()), batch.ids.ne[0]});
     forward.embed(batch, residual);
-    for (std::uint32_t l = 0; l < c.num_hidden_layers; ++l) {
+    const bool loop = c.loop_passes > 1;
+    DeviceBuffer snapshots(loop ? 2 * backing.bytes : 0);
+    Tensor anchor(snapshots.p, DType::BF16, {residual.ne[0], residual.ne[1]});
+    Tensor previous = anchor;
+    if (loop) { previous.data = static_cast<std::byte*>(snapshots.p) + backing.bytes; }
+    for (std::uint32_t l = 0; l < q4::execution::visit_count(c); ++l) {
         device.synchronize(); // the previous layer's experts are no longer read
-        harness.streamed->load(l);
+        harness.streamed->load(q4::execution::layer_visit(c, l).layer);
+        if (loop) { forward.enter_loop_visit(l, residual, anchor, previous); }
         forward.layer(l, batch, residual, tap);
     }
     forward.finish(batch, residual, &logits);
@@ -547,6 +558,54 @@ bool check_cpu_columns(const q4::execution::Parameters& parameters, DeviceContex
     return ok;
 }
 
+bool check_recurrent_widths(const q4::execution::Parameters& parameters, DeviceContext& device,
+                            q4::NgramVolume& volume, const std::vector<std::int32_t>& tokens,
+                            std::int32_t context, KvCacheStorage kv) {
+    const auto& c = parameters.model.config().text;
+    const auto n = static_cast<std::int32_t>(tokens.size());
+    const auto vocab = static_cast<std::int32_t>(c.vocab_size);
+    // Two independent lanes: scalar state advances immediately, while the other lane consumes
+    // consecutive positions in a single call. A final short chunk also checks state at a boundary.
+    bool ok = true;
+    for (std::int32_t width = 2; width <= n; ++width) {
+        if (ops::gated_delta_net_workspace_capacity_bytes(c.gdn.key_heads, c.gdn.value_heads, width, width) != 0) {
+            break;
+        }
+        Harness harness(parameters, device, context, width, 2, kv);
+        DeviceBuffer reference(static_cast<std::size_t>(vocab) * width * sizeof(float));
+        DeviceBuffer actual(reference.bytes);
+        bool same = true;
+        for (std::int32_t first = 0; first < n; first += width) {
+            const auto count = std::min(width, n - first);
+            Tensor ref(reference.p, DType::FP32, {vocab, count});
+            for (std::int32_t t = 0; t < count; ++t) {
+                auto step = make_call(c, volume, {tokens}, first + t, 1, {0}, {0}, true);
+                Tensor row = ref.slice(1, t, 1);
+                run_call(harness, device, step.batch, row);
+            }
+            auto chunk = make_call(c, volume, {tokens}, first, count, {1}, {1}, true);
+            Tensor logits(actual.p, DType::FP32, {vocab, count});
+            run_call(harness, device, chunk.batch, logits);
+            device.synchronize();
+            const auto rows = static_cast<std::size_t>(vocab) * count;
+            const auto expected = to_float(reference, rows);
+            const auto observed = to_float(actual, rows);
+            const auto mismatch = std::mismatch(expected.begin(), expected.end(), observed.begin());
+            if (mismatch.first != expected.end()) {
+                const auto i = static_cast<std::size_t>(mismatch.first - expected.begin());
+                std::printf("recurrent width %d first differs at position %zu token %zu: %.9g vs scalar %.9g\n",
+                            width, static_cast<std::size_t>(first) + i / vocab, i % vocab,
+                            *mismatch.second, *mismatch.first);
+                same = false;
+                break;
+            }
+        }
+        if (same) { std::printf("recurrent width %d: all %d vocabulary rows match scalar updates\n", width, n); }
+        ok &= same;
+    }
+    return ok;
+}
+
 // --decode-widths: the last token decoded in batches of 1..8 identical sequences (after identical
 // prefills) must give every row the solo row's bits in every block's residual, routes, mixer and
 // MoE inputs and outputs, and logits (the Forward's share of the exact route's request invariance);
@@ -622,20 +681,24 @@ bool check_decode_widths(const q4::execution::Parameters& parameters, DeviceCont
             std::printf("width 1: reference row recorded\n");
             continue;
         }
-        static const char* kTaps[] = {"residual", "routes", "mixer in", "mixer out", "moe in", "moe out"};
         for (std::int32_t col = 0; col < width; ++col) {
             std::string first = "none";
             for (std::size_t b = 0; b < blocks && first == "none"; ++b) {
                 const auto got = column(b, col);
-                for (std::size_t i = 0; i < column_words; ++i) {
-                    if (got[i] != solo[b][i]) {
-                        const std::size_t part = i < static_cast<std::size_t>(W)         ? 0
-                                                 : i < static_cast<std::size_t>(W + 2 * K) ? 1
-                                                                                           : 2 + (i - W - 2 * K) / H;
-                        first = "block " + std::to_string(b) + " " + kTaps[part];
-                        break;
+                const auto report = [&](const char* site, std::size_t offset, std::size_t count) {
+                    if (std::equal(got.begin() + offset, got.begin() + offset + count, solo[b].begin() + offset)) {
+                        return;
                     }
-                }
+                    if (first == "none") { first = "block " + std::to_string(b); }
+                    first += std::string(" ") + site;
+                };
+                const std::size_t io = W + 2 * K;
+                report("mixer-in", io, H);
+                report("mixer-out", io + H, H);
+                report("moe-in", io + 2 * H, H);
+                report("routes", W, 2 * K);
+                report("moe-out", io + 3 * H, H);
+                report("residual", 0, W);
             }
             const bool logits_same = std::equal(solo_logits.begin(), solo_logits.end(),
                                                 all_logits.begin() + static_cast<std::ptrdiff_t>(col * vocab));
@@ -817,7 +880,9 @@ int main(int argc, char** argv) {
         KvCacheStorage kv      = KvCacheStorage::BFloat16;
         bool cpu_columns    = false;
         bool decode_widths  = false;
+        bool recurrent_widths = false;
         bool screened_heads = false;
+        bool loop_features = false;
     };
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
@@ -832,8 +897,18 @@ int main(int argc, char** argv) {
                 load.rope_yarn_factor = std::stof(argv[++i]);
                 continue;
             }
+            if (arg == "--loop-adapter" || arg == "--loop-passes") {
+                if (++i == argc) { throw std::invalid_argument(arg + " requires a value"); }
+                if (arg == "--loop-adapter") { load.loop_adapter = argv[i]; }
+                else { load.loop_passes = std::stoul(argv[i]); }
+                continue;
+            }
             if (arg == "--expert-a4-activations") {
                 load.expert_a4_activations = true;
+                continue;
+            }
+            if (arg == "--device-experts") {
+                load.device_experts = true;
                 continue;
             }
             if (arg == "--stream-experts") {
@@ -855,6 +930,11 @@ int main(int argc, char** argv) {
                 jobs.back().decode_widths = true;
                 continue;
             }
+            if (arg == "--recurrent-widths") {
+                if (jobs.empty()) { throw std::invalid_argument("--recurrent-widths needs a token list before it"); }
+                jobs.back().recurrent_widths = true;
+                continue;
+            }
             if (arg == "--screened-heads") {
                 if (jobs.empty()) { throw std::invalid_argument("--screened-heads needs a token list before it"); }
                 jobs.back().screened_heads = true;
@@ -868,7 +948,11 @@ int main(int argc, char** argv) {
             if (jobs.empty() || i + 1 >= argc) { throw std::invalid_argument(arg + " needs a token list before it and a value"); }
             const std::string value = argv[++i];
             Job& job = jobs.back();
-            if (arg == "--logits") {
+            if (arg == "--loop-features") {
+                job.loop_features = true;
+                load.speculative = SpeculativeBackend::DFlash2;
+                load.draft_model = value;
+            } else if (arg == "--logits") {
                 job.logits_path = value;
             } else if (arg == "--residuals") {
                 job.residuals_path = value;
@@ -889,6 +973,9 @@ int main(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("unknown option " + arg);
             }
+        }
+        if (load.device_experts && load.stream_experts) {
+            throw std::invalid_argument("--device-experts and --stream-experts are mutually exclusive");
         }
         const bool scoring = !jobs.front().dump_path.empty();
         for (const Job& job : jobs) {
@@ -1003,11 +1090,28 @@ int main(int argc, char** argv) {
         const std::string& residuals_path = job.residuals_path;
         const std::string& routes_path    = job.routes_path;
         const std::string& blocks_path    = job.blocks_path;
+        if (job.loop_features) {
+            if (n < 3 || load.stream_experts || c.loop_passes != 3) {
+                throw std::invalid_argument("--loop-features requires three passes, resident banks and at least 3 tokens");
+            }
+            Harness harness(parameters, device, context, n, 2, job.kv);
+            for (const int first : {0, n - 1}) {
+                const int width = first == 0 ? n - 1 : 1;
+                auto oracle = make_call(c, volume, {tokens}, first, width, {0}, {0});
+                auto actual = make_call(c, volume, {tokens}, first, width, {1}, {1});
+                infernix::test::check_loop_feature_call(*harness.forward, device, c, *model->config().dflash2,
+                                                        oracle.batch, actual.batch, first == 0);
+            }
+            return 0;
+        }
         if (job.cpu_columns) {
             if (load.stream_experts) { throw std::invalid_argument("--cpu-columns reads a pinned bank: not with --stream-experts"); }
             return check_cpu_columns(parameters, device, volume, tokens, context, job.kv) ? 0 : 1;
         }
         if (job.decode_widths) { return check_decode_widths(parameters, device, volume, tokens, context, job.kv) ? 0 : 1; }
+        if (job.recurrent_widths) {
+            return check_recurrent_widths(parameters, device, volume, tokens, context, job.kv) ? 0 : 1;
+        }
         if (job.screened_heads) { return check_screened_heads(parameters, device, volume, tokens, context, job.kv) ? 0 : 1; }
         Harness harness(parameters, device, context, n, 3, job.kv);
         DeviceBuffer logits(vocab * 2 * sizeof(float));

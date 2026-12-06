@@ -4,7 +4,11 @@ param(
     [string]$ModelDirectory = (Join-Path $HOME 'models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix'),
     [string]$ModelId = 'infernix-fastq',
     [ValidateRange(1,65535)][int]$Port = 18002,
-    [ValidateSet('dflash2','mtp')][string]$Backend,
+    [ValidateSet('plain','mtp','dflash2')][string]$Backend,
+    [string]$LoopAdapter,
+    [ValidateRange(1,3)][int]$LoopPasses,
+    [ValidateRange(0,63)][int]$NgramDraftTokens = 31,
+    [switch]$Reproducible,
     [string]$DraftPath = (Join-Path $HOME 'models/Qwen4-35B-A3B-DFlash2-Infernix/Qwen4-35B-A3B-DFlash2-Infernix.infernix')
 )
 $ErrorActionPreference = 'Stop'
@@ -32,22 +36,36 @@ if ($flashNext) {
 $model = (Get-Item -LiteralPath (Join-Path $ModelDirectory $modelFile)).FullName
 $ngram = (Get-Item -LiteralPath (Join-Path $ModelDirectory $ngramFile)).FullName
 $options = @(
-    $model, '--model-id', $ModelId, '--spec', $Backend,
-    '--expert-a4-activations', '--draft-tokens', 'auto', '--lm-head-draft',
+    $model, '--model-id', $ModelId,
     '--ngram-volume', $ngram, '--ngram-residency', 'volume', '--ngram-cache-mib', '256',
-    '--ngram-draft-tokens', '31', '--ngram-min-match', '8',
     '--max-context', '262144', '--kv-capacity', '524288', '--prefill-chunk', '16384',
     '--pending-timeout-ms', '300000', '--preserve-thinking', '--restore-tool-reasoning',
     '--reasoning-loop', 'conclude', '--tolerant-tool-calls',
     '--default-max-tokens', '32768', '--host', '127.0.0.1', '--port', $Port
 ) + $profileOptions
+if ($PSBoundParameters.ContainsKey('LoopPasses') -and !$LoopAdapter) { throw '-LoopPasses requires -LoopAdapter.' }
+if ($LoopAdapter) {
+    $options += @('--loop-adapter', (Get-Item -LiteralPath $LoopAdapter).FullName)
+    if ($PSBoundParameters.ContainsKey('LoopPasses')) { $options += @('--loop-passes', $LoopPasses) }
+}
+if ($Backend -eq 'plain') {
+    if ($PSBoundParameters.ContainsKey('NgramDraftTokens') -and $NgramDraftTokens -ne 0) {
+        throw 'Plain decoding requires -NgramDraftTokens 0.'
+    }
+    $options += @('--ngram-draft-tokens', '0')
+} else {
+    $options += @('--spec', $Backend, '--draft-tokens', 'auto', '--lm-head-draft',
+        '--ngram-draft-tokens', $NgramDraftTokens, '--ngram-min-match', '8')
+}
+# The A3B narrow W4A4 kernel is a fast path. Its deterministic route uses the artifact's A16 expert inputs.
+if ($Reproducible) { $options += '--reproducible' } else { $options += '--expert-a4-activations' }
 if ($Backend -eq 'dflash2') {
     $options += @('--draft-model', (Get-Item -LiteralPath $DraftPath).FullName)
 }
 $launch = [Diagnostics.ProcessStartInfo]::new((Get-Item -LiteralPath $Executable).FullName)
 $launch.UseShellExecute = $false
 $launch.Environment['INFERNIX_EXPERTS_ON_GPU'] = '1'
-$launch.Environment['INFERNIX_DRAFT_EXPERT_PRUNE'] = '0.10'
+$launch.Environment['INFERNIX_DRAFT_EXPERT_PRUNE'] = if ($Reproducible) { '0' } else { '0.10' }
 if (!$flashNext) { $launch.Environment['INFERNIX_TMP_NGRAM_PARALLEL_GATHER'] = '1' }
 foreach ($option in $options) { $launch.ArgumentList.Add([string]$option) }
 $server = [Diagnostics.Process]::Start($launch)

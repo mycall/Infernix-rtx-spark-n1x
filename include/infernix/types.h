@@ -703,6 +703,8 @@ struct EngineOptions {
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
     std::filesystem::path lora_path;
+    std::filesystem::path loop_adapter;
+    std::optional<std::uint32_t> loop_passes; // unset uses the adapter's three trained passes
     std::filesystem::path ablate_sidecar_path;
     // Qwen3.8-Flash-Next's per-layer n-gram embedding volume. Empty uses `<artifact>.ngram`.
     std::filesystem::path ngram_volume_path;

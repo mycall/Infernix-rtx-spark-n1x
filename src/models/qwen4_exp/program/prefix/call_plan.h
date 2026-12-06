@@ -41,6 +41,18 @@ struct CallPlan {
     double seconds = 0.0;
 };
 
+// A prompt chunk or forced-token call. Ordinary generated tokens between these
+// ranges were processed by decode (or its column-invariant verifier).
+struct WideCall {
+    std::uint32_t begin;
+    std::uint32_t end;
+};
+
+// Recreate the original prefill/forced widths and one-column decode updates
+// between them. The cached frontier may already cover some or all of the work.
+[[nodiscard]] std::vector<std::uint32_t> replay_ends(std::span<const WideCall> calls,
+                                                     std::uint32_t frontier, std::uint32_t target);
+
 // Calls covering [frontier, prompt_tokens): boundaries {frontier} ∪ kept exact taps ∪ {prompt_tokens},
 // each segment running `chunk`-token calls and one remainder call. Boundary exact taps (Explicit,
 // Structural) are always kept; every other exact tap (the generation opener, Automatic) is kept, in

@@ -37,6 +37,8 @@ struct LoadOptions {
     bool expert_csf     = false;
     // Qwen4Exp DFlash2: the companion artifact of the drafter (SpeculativeOptions::draft_model).
     std::filesystem::path draft_model;
+    std::filesystem::path loop_adapter;
+    std::optional<std::uint32_t> loop_passes;
     std::filesystem::path lora;
     std::filesystem::path ablate;
     // Qwen4Exp: the artifact's 2-bit screens (--screen-heads), each bound when present for its consumer (an
@@ -144,6 +146,8 @@ struct LoadOptions {
             .a16_activations          = architecture != Architecture::Qwen4Exp && options.expert_a16_activations,
             .expert_csf               = options.expert_csf,
             .draft_model              = options.speculative.draft_model,
+            .loop_adapter             = options.loop_adapter,
+            .loop_passes              = options.loop_passes,
             .lora                     = options.lora_path,
             .ablate                   = options.ablate_sidecar_path,
             // The screens are Qwen4Exp's (a Qwen3.5 Program compares these options with its loaded ones).

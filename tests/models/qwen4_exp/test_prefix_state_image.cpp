@@ -12,6 +12,7 @@
 #include "core/layout.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
+#include "models/qwen4_exp/execution/loop_visits.h"
 #include "models/qwen4_exp/program/prefix/state_image.h"
 
 #include <cuda_runtime.h>
@@ -160,6 +161,46 @@ void test_layout(const TextConfig& c) {
     require(plain.group_begin[plain.drafter_group()] == plain.group_begin[plain.drafter_group() + 1] &&
                 plain.fingerprint != layout.fingerprint && plain.image_bytes < layout.image_bytes,
             "without MTP the MTP group is empty and the layout differs");
+}
+
+void test_loop_state_layout() {
+    TextConfig c = flash_next();
+    c.hidden_size = 2048;
+    c.num_hidden_layers = 40;
+    c.gdn.value_heads = 32;
+    c.layer_types.resize(c.num_hidden_layers);
+    std::uint32_t physical_gdn = 0, physical_attention = 0;
+    for (const auto type : c.layer_types) {
+        c.compact_layer_indices.push_back(type == MixerKind::Gdn ? physical_gdn++ : physical_attention++);
+    }
+    for (const auto passes : {1U, 2U, 3U}) {
+        c.loop_passes = passes;
+        c.attention_layers = 10 + 4 * (passes - 1);
+        c.gdn_layers = 30 + 12 * (passes - 1);
+        const auto layout = plan_state_image(state_image_spec(c, true, KvCacheStorage::Int8Group64));
+        std::uint32_t visit = 0, gdn = 0, attention = 0;
+        const auto check_span = [&](std::uint32_t begin, std::uint32_t end, std::uint32_t pass) {
+            for (auto layer = begin; layer < end; ++layer, ++visit) {
+                const auto mapped = execution::layer_visit(c, visit);
+                require(mapped.layer == layer && mapped.pass == pass, "visit uses the expected block and pass");
+                const bool recurrent = c.layer_types[layer] == MixerKind::Gdn;
+                const auto slot = recurrent ? gdn++ : attention++;
+                require(mapped.compact == slot, "each visit has its own state slot");
+                const auto kind = recurrent ? StateImagePart::Kind::GdnRecurrent : StateImagePart::Kind::QsaTail;
+                const auto& part = layout.parts.at(layout.group_begin.at(visit) + (layer == c.ple.layer ? 1 : 0));
+                require(part.kind == kind && part.index == slot, "restore reads the same slot the visit writes");
+                require(mapped.final_visit == (layer < 12 || layer >= 28 || pass + 1 == passes),
+                        "feature capture selects the last visit to its physical block");
+            }
+        };
+        check_span(0, 12, 0);
+        for (std::uint32_t pass = 0; pass < passes; ++pass) { check_span(12, 28, pass); }
+        check_span(28, 40, 0);
+        require(execution::visit_count(c) == visit && layout.drafter_group() == visit,
+                "the drafter follows all target visits");
+        require(kv_page_geometry(c, KvCacheStorage::Int8Group64, true).kv_layers == attention + 1,
+                "one KV layer per attention visit plus MTP");
+    }
 }
 
 void test_round_trips(const TextConfig& c) {
@@ -416,6 +457,7 @@ int main() {
     try {
         const TextConfig c = flash_next();
         test_layout(c);
+        test_loop_state_layout();
         test_draft_ring_layout(c);
         if (cuda_unavailable()) {
             std::printf("SKIP: no usable CUDA device\n");

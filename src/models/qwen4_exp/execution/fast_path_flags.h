@@ -5,9 +5,10 @@
 
 namespace infernix::models::qwen4_exp::execution {
 
-// The fast paths the Forward runs (models/qwen4_exp/program/fast_paths.h selects them): each field
-// is false or Exact on the reproducible route (--reproducible).
+// Target arithmetic selected by models/qwen4_exp/program/fast_paths.h.
 struct ForwardFastPaths {
+    // Decode/verification must give the same target row for every round width.
+    bool invariant_decode = true;
     // The dense projections' fast-route flags of every call: q8-sliced-k (GDN q/k/v/z, GDN and QSA output),
     // fp8-a8-pair or fp8-a8-pair-block32 (recipe C's FP8 rows) and --a8-activations' GgmlA8 (a GGUF import's
     // calls of 1-31 columns). Each flag reaches only the problems that register it.

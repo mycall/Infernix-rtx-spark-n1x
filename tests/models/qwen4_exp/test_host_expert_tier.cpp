@@ -211,6 +211,12 @@ void test_fetch(const ExpertStore& store) {
         device.consume(i + 1);
     }
     check(all, "fetch: 20 records (10 from RAM, 10 through an 8-slot ring) land in job order with their bytes");
+    // A later visit switches a fetched expert to CPU service after the device consumed the slot.
+    std::vector<std::uint32_t> visit_status;
+    std::vector<bool> visit_valid;
+    (void)serve(tier, {50, 51}, visit_status, visit_valid);
+    check(std::all_of(visit_valid.begin(), visit_valid.end(), [](bool ok) { return ok; }),
+          "CPU demands after GPU consumption read each requested record");
     tier.end_round();
     tier.begin_round(32); // publishes the agent's counters
     check(tier.stats().run_reads > runs_before &&
@@ -723,6 +729,19 @@ int main(int argc, char** argv) {
             bool all_many = true;
             for (std::size_t i = 0; i < many.size(); ++i) { all_many = all_many && valid[i]; }
             check(all_many, "20 demands through an 8-slot ring land correctly");
+            // A later layer visit asks for the first experts again after their slots were recycled.
+            (void)serve(tier, {91, 92, 93}, statuses, valid);
+            check(std::all_of(valid.begin(), valid.end(), [](bool ok) { return ok; }),
+                  "repeated expert visits reread recycled slots in the same round");
+            // The second waiter must retain its bytes while other keys cycle through the ring.
+            const auto first = tier.demand(2, 30), second = tier.demand(2, 30); // key 110
+            std::uint32_t status = 0;
+            const auto* held = tier.wait(second, status);
+            tier.done(first);
+            (void)serve(tier, {94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105}, statuses, valid, 4);
+            check(first == second && status == 0 && matches(held, 110),
+                  "a duplicate demand keeps its bytes until the final reader finishes");
+            tier.done(second);
             tier.begin_round(32);
             tier.controller().check();
 

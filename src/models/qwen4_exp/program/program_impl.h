@@ -573,6 +573,7 @@ struct ResumeStateImpl {
     bool generated       = false; // paused after its first token (the ledger runs past the prompt)
     std::uint32_t counted = 0;  // a prompt pause: the prompt frontier the Engine had counted as prefilled
     std::vector<std::int32_t> history; // prompt, then committed output
+    std::vector<prefix::WideCall> wide_calls; // arithmetic boundaries preserved by replay
     std::uint32_t prompt_tokens = 0;
     // Prefix-cache lookup keys over the ledger (the prompt's, extended over published output
     // blocks), and the capture the pause published.
@@ -615,6 +616,7 @@ public:
         std::uint32_t extent      = 0; // the positions the request may ever hold (prompt + output)
         // The prompt's planned prefill calls (design §19.3.1): exclusive ends, the last prompt_tokens.
         std::vector<std::uint32_t> calls;
+        std::vector<prefix::WideCall> wide_calls;
         std::size_t next_call = 0;
         LaneRope rope;                    // RoPE positions of the lane's tokens (design §19.3.2)
         std::unique_ptr<LaneVision> vision; // the encode window and handoff of a media prompt
@@ -1536,7 +1538,7 @@ public:
             tier.fetch     = fetch_channel_.get();
             // A layer walk's step calls ceil(layers / n) layers once per chunk of its n-chunk span (one
             // tier round per step): at most layers + n - 1 layer calls.
-            tier.layer_calls = store->layers() + kWalkMaxTokens / static_cast<std::uint32_t>(std::max(chunk_, 1)) + 1U;
+            tier.layer_calls = execution::visit_count(c_) + kWalkMaxTokens / static_cast<std::uint32_t>(std::max(chunk_, 1)) + 1U;
             // An expert stripe on a second drive: each record's tail is read from it while its head
             // is read from the artifact, at the same depth per drive.
             const ExpertStore* records = &*store;
@@ -1580,42 +1582,48 @@ public:
         // The prefill stream copies records into ring slots of the frame pitch; a GGUF import's
         // banks keep their own (smaller) strides.
         if (options_.prefill_stream && options_.expert_cache) {
+            const auto layer_of = [this](std::uint32_t visit) { return execution::layer_visit(c_, visit).layer; };
+            std::vector<std::uint64_t> visit_strides;
+            for (std::uint32_t visit = 0; visit < execution::visit_count(c_); ++visit) {
+                visit_strides.push_back(host_strides[layer_of(visit)]);
+            }
             ExpertStream::RecordOf record_of;
             if (tier_) {
-                record_of = [tier = tier_.get()](std::uint32_t layer, std::uint32_t expert) {
-                    return tier->record(tier->key(layer, expert));
+                record_of = [tier = tier_.get(), layer_of](std::uint32_t visit, std::uint32_t expert) {
+                    return tier->record(tier->key(layer_of(visit), expert));
                 };
             } else {
                 std::vector<const std::uint8_t*> banks; // device addresses: the stream batches its copies
                 for (const auto& layer : parameters_.layers) {
                     banks.push_back(reinterpret_cast<const std::uint8_t*>(layer.moe.bank->planes.device_records));
                 }
-                record_of = [banks = std::move(banks), host_strides](std::uint32_t layer, std::uint32_t expert) {
+                record_of = [banks = std::move(banks), host_strides, layer_of](std::uint32_t visit, std::uint32_t expert) {
+                    const auto layer = layer_of(visit);
                     return banks[layer] + static_cast<std::size_t>(expert) * host_strides[layer];
                 };
             }
             ExpertStream::Hold hold;
             ExpertStream::SsdReads ssd;
             if (tier_) {
-                hold = [tier = tier_.get()](std::uint32_t layer, std::uint32_t expert) {
-                    tier->stream_pin(tier->key(layer, expert));
+                hold = [tier = tier_.get(), layer_of](std::uint32_t visit, std::uint32_t expert) {
+                    tier->stream_pin(tier->key(layer_of(visit), expert));
                 };
-                ssd.read = [tier = tier_.get()](std::uint32_t layer, std::uint32_t expert) {
-                    return tier->stream_read(tier->key(layer, expert));
+                ssd.read = [tier = tier_.get(), layer_of](std::uint32_t visit, std::uint32_t expert) {
+                    return tier->stream_read(tier->key(layer_of(visit), expert));
                 };
                 ssd.wait    = [tier = tier_.get()](std::int32_t slot) { return tier->stream_wait(slot); };
                 ssd.release = [tier = tier_.get()](std::int32_t slot) { tier->stream_release(slot); };
-                ssd.layer_cap = [tier = tier_.get()](std::uint32_t layer) { return tier->stream_layer_cap(layer); };
+                ssd.layer_cap = [tier = tier_.get(), layer_of](std::uint32_t visit) { return tier->stream_layer_cap(layer_of(visit)); };
             }
-            expert_stream_ = std::make_unique<ExpertStream>(c_.num_hidden_layers, c_.moe.experts, record_stride,
+            expert_stream_ = std::make_unique<ExpertStream>(execution::visit_count(c_), c_.moe.experts, record_stride,
                                                                        std::move(record_of), !tier_, std::move(hold),
-                                                                       host_strides, std::move(ssd));
+                                                                       std::move(visit_strides), std::move(ssd));
             if (tier_ && tier_->stream_bounce_slots() > 0) {
                 // Unpinned records stream through the tier's bounce slots, still two layers ahead.
                 HostExpertTier* tier = tier_.get();
                 expert_stream_->set_staging(ExpertStream::Staging{
-                    .unpinned = [tier](std::uint32_t layer, std::uint32_t expert) {
-                        return tier->unpinned_record(tier->key(layer, expert));
+                    .unpinned = [tier, layer_of](std::uint32_t visit, std::uint32_t expert) {
+                        return tier->unpinned_record(tier->key(layer_of(visit), expert));
                     },
                     .slot     = [tier](std::uint32_t i) { return tier->stream_bounce_slot(i); },
                     .copy     = [tier](std::span<const std::pair<std::uint8_t*, const std::uint8_t*>> copies) {
@@ -2087,6 +2095,28 @@ public:
             reset_slot(index);
             lane.calls = plan_prefill(data, 0, {}, false).ends;
         }
+        lane.wide_calls.clear();
+        if (options_.fast_paths.invariant_decode) {
+            if (resume != nullptr) {
+                const auto& saved = *resume->impl_;
+                lane.wide_calls = saved.wide_calls;
+                if (lane.state_tokens < saved.target) {
+                    auto ends = prefix::replay_ends(saved.wide_calls, lane.state_tokens, saved.target);
+                    const auto next = std::upper_bound(lane.calls.begin(), lane.calls.end(), saved.target);
+                    ends.insert(ends.end(), next, lane.calls.end());
+                    lane.calls = std::move(ends);
+                }
+            } else if (lane.state_tokens > 0) {
+                // A request admitted from a cache tap has already crossed these cold-grid calls.
+                const auto cached_grid = prefix::plan_calls(0, lane.state_tokens, static_cast<std::uint32_t>(chunk_),
+                                                            {}, call_cost());
+                std::uint32_t begin = 0;
+                for (const auto end : cached_grid.ends) {
+                    remember_wide_call(lane, begin, end);
+                    begin = end;
+                }
+            }
+        }
         lane.next_call = 0;
         clear_prompt_uses(lane);
         lane.mtp_policy_rounds = 0;
@@ -2204,6 +2234,14 @@ public:
 
     // ---------------------------------------------------------------- pause and replay (design §19.3.13)
 
+    void remember_wide_call(Lane& lane, std::uint32_t begin, std::uint32_t end) {
+        // Re-executing calls from a previous pause adds no new arithmetic boundaries.
+        if (options_.fast_paths.invariant_decode && end - begin > 1 &&
+            (lane.wide_calls.empty() || begin >= lane.wide_calls.back().end)) {
+            lane.wide_calls.push_back({begin, end});
+        }
+    }
+
     // The lane's request-level state a pause keeps (everything but the model state and the pages).
     void save_request(const Lane& lane, ResumeStateImpl& r) const {
         r.begin                   = lane.begin;
@@ -2222,6 +2260,7 @@ public:
         r.cpu_served_at_admission = lane.cpu_served_at_admission;
         r.ngram                   = lane.ngram;
         r.gate                    = lane.gate;
+        r.wide_calls              = lane.wide_calls;
     }
 
     void restore_request(Lane& lane, const ResumeStateImpl& r) {
@@ -2263,17 +2302,15 @@ public:
         if (prefix_) {
             // The pause's capture lands first, so the selection can see it.
             prefix_->drain();
-            selection = b.reuse ? prefix_select(ledger, b, index) : prefix_root(ledger, b);
+            selection = b.reuse ? prefix_select(ledger, b, index, options_.fast_paths.invariant_decode ? &r : nullptr)
+                                : prefix_root(ledger, b);
             if (!selection) {
                 BindingReservation out;
                 out.shortage.main_kv_pages = pages > pool_->available_pages() ? pages - pool_->available_pages() : 1U;
                 return out;
             }
-            // A state cached at the paused frontier itself leaves nothing to replay.
-            selection->plan = selection->frontier < r.target
-                                  ? prefix::plan_calls(selection->frontier, r.target, static_cast<std::uint32_t>(chunk_), {},
-                                                       call_cost())
-                                  : prefix::CallPlan{};
+            // The ledger below supplies replay's original call boundaries; it publishes no new taps.
+            selection->plan = {};
             prefix_pin(*selection);
         }
         lane.history       = r.history;
@@ -2330,7 +2367,6 @@ public:
             lane.prefix.taps.clear();
             lane.reservation   = std::move(*reservation);
             lane.prefix.reused = selection->frontier;
-            lane.calls         = selection->plan.ends;
         } else {
             if (pool_->available_pages() < pages) { (void)grow_kv(pages); }
             auto reservation = pool_->reserve(pages);
@@ -2354,7 +2390,14 @@ public:
             lane.reservation = std::move(*reservation);
             tables_->publish(lane.row.handle(), 0, std::span<const DeviceKVPageLease>(lane.pages), device_.stream);
             reset_slot(index);
-            lane.calls = prefix::plan_calls(0, r.target, static_cast<std::uint32_t>(chunk_), {}, call_cost()).ends;
+        }
+        lane.wide_calls = r.wide_calls;
+        lane.calls.clear();
+        if (lane.state_tokens < r.target) {
+            lane.calls = options_.fast_paths.invariant_decode
+                             ? prefix::replay_ends(r.wide_calls, lane.state_tokens, r.target)
+                             : prefix::plan_calls(lane.state_tokens, r.target, static_cast<std::uint32_t>(chunk_),
+                                                  {}, call_cost()).ends;
         }
         lane.next_call = 0;
         clear_prompt_uses(lane);
@@ -2460,7 +2503,7 @@ public:
         save_request(lane, *saved);
         // A replaying lane short of its frontier publishes what it has rebuilt so far.
         if (!walking) { prefix_finish(lane, index); }
-        saved->capture = lane.prefix.capture;
+        saved->capture = lane.prefix.captured ? lane.prefix.capture : 0;
         release(index);
         pause_.emplace(ResumeState(std::move(saved)));
         ++revision_;
@@ -2473,9 +2516,12 @@ public:
         if (!lanes_[index].replay || lanes_[index].phase != Phase::Prefill) {
             throw std::logic_error("Qwen4Exp: replay on a lane that is not replaying");
         }
+        // Prompt progress excludes work already reported before the pause. Replay accounting
+        // covers every token recomputed from the restored state to the paused frontier.
+        const std::uint32_t restored = lanes_[index].state_tokens;
         const PrefillProgress progress = advance_prefill(sequence, nullptr); // replay samples nothing
         ReplayProgress out;
-        out.processed_tokens = progress.processed_prompt_tokens;
+        out.processed_tokens = lanes_[index].state_tokens - restored;
         out.complete         = progress.complete;
         out.timing           = progress.timing;
         return out;
@@ -2702,6 +2748,7 @@ public:
             return_stream_lease();
             return_wide_work();
         }
+        remember_wide_call(lane, lane.state_tokens, lane.state_tokens + static_cast<std::uint32_t>(width));
         lane.state_tokens += static_cast<std::uint32_t>(width);
         if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
         prefix_after_prefill_call(lane, index, last);
@@ -3326,6 +3373,7 @@ public:
                                         staged_lane());
             }
             apply_vram_target(false);
+            remember_wide_call(lane, lane.state_tokens, lane.state_tokens + stride);
             lane.state_tokens += stride;
             if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
         }
@@ -5057,7 +5105,7 @@ private:
         // share (design §19.3.12) gates the stream on each layer's routing.
         split_call_ = streamed && split_policy_ && batch * width <= split_columns();
         if (streamed) {
-            expert_stream_->begin(ring_span(), residency_->host_table(), s, split_call_);
+            expert_stream_->begin(ring_span(), stream_residency(), s, split_call_);
             tier_losses_at_span_ = tier_losses();
         }
         const WideWork wide(*this, batch * width);
@@ -5284,6 +5332,22 @@ private:
     }
 
     // The ring (the stream lease) and the walk's area (its own lease).
+    const std::int32_t* stream_residency() {
+        const auto* table = residency_->host_table();
+        if (c_.loop_passes == 1) { return table; }
+        // The stream pipelines by visit, including its copy-ahead and consumed events.
+        // Physical visits of one expert bank read the same current frame mappings.
+        const auto experts = c_.moe.experts;
+        const auto visits = execution::visit_count(c_);
+        stream_visit_frames_.resize(static_cast<std::size_t>(visits) * experts);
+        for (std::uint32_t visit = 0; visit < visits; ++visit) {
+            const auto layer = execution::layer_visit(c_, visit).layer;
+            std::copy_n(table + static_cast<std::size_t>(layer) * experts, experts,
+                        stream_visit_frames_.data() + static_cast<std::size_t>(visit) * experts);
+        }
+        return stream_visit_frames_.data();
+    }
+
     DeviceSpan ring_span() const noexcept { return DeviceSpan{stream_lease_.memory.data, stream_ring_bytes_}; }
     std::byte* walk_area() const noexcept { return static_cast<std::byte*>(stream_walk_lease_.memory.data); }
 
@@ -5910,7 +5974,7 @@ private:
             return;
         }
         if (part == ForwardPart::Tail) {
-            forward_->run_range(fb, logits, verify_split_layer(), c_.num_hidden_layers, /*do_embed=*/false,
+            forward_->run_range(fb, logits, verify_split_layer(), execution::visit_count(c_), /*do_embed=*/false,
                                 /*do_finish=*/true);
         } else {
             forward_->run(fb, logits);
@@ -7732,7 +7796,7 @@ private:
         return root;
     }
     std::optional<PrefixSelection> prefix_select(const qwen3_5::PreparedPromptData& prompt, const BasePlanImpl& base,
-                                                 std::uint32_t lane);
+                                                 std::uint32_t lane, const ResumeStateImpl* replay = nullptr);
     void pc_make_room(std::uint32_t pages);
     // Whether a fresh prompt reusing `reuse` tokens should wait for a prefilling sibling's snapshot
     // inside their shared prefix; plans that snapshot as a boundary tap of the sibling when so.
@@ -8279,6 +8343,7 @@ private:
     bool clear_prefix_on_release_ = false;
     std::unique_ptr<ExpertResidency> residency_;
     std::unique_ptr<ExpertStream> expert_stream_;
+    std::vector<std::int32_t> stream_visit_frames_;
     // The drafter pool (candidates §22 VM-01): the MTP drafter's pooled experts (their memory is
     // declared first, so the pool, whose copies write it, goes first) and when it last reported.
     DeviceBuffer drafter_pool_memory_;
@@ -8307,7 +8372,7 @@ private:
         std::vector<std::int32_t> begins, widths, offsets; // per chunk: position, width, residual column
         std::uint32_t next_layer      = 0;                // the next decoder layer to enqueue
         std::uint32_t layers_per_step = 1;
-        std::size_t io_stride = 0, residual_bytes = 0;
+        std::size_t io_stride = 0, io_offset = 0, residual_bytes = 0;
         std::int32_t host_slot = 0; // the lane's state slot as the Forward reads it on the host
         std::vector<std::optional<execution::MtpChunk>> mtp;
         std::vector<std::optional<execution::VisionInput>> vision;

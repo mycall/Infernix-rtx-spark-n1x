@@ -39,6 +39,12 @@ constexpr std::size_t kGraphRetryHeadroomBytes = std::size_t{1} << 30;
 
 void validate_engine_options(const EngineOptions& options, models::Architecture architecture,
                              bool offloaded_experts) {
+    if (options.loop_passes && options.loop_adapter.empty()) {
+        throw std::invalid_argument("--loop-passes requires --loop-adapter");
+    }
+    if (!options.loop_adapter.empty() && architecture != models::Architecture::Qwen4Exp) {
+        throw std::invalid_argument("--loop-adapter requires a Qwen4-35B-A3B target");
+    }
     if (options.artifact_path.empty()) {
         throw std::invalid_argument("Engine artifact_path must not be empty");
     }

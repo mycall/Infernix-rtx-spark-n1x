@@ -80,6 +80,9 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     } catch (const std::exception&) {}
     if (inkling2) {
         architecture = models::Architecture::Inkling2Loop;
+        if (!engine_options.loop_adapter.empty() || engine_options.loop_passes) {
+            throw std::invalid_argument("--loop-adapter and --loop-passes require a Qwen4-35B-A3B target");
+        }
         return runtime::normalize_inkling2_options(std::move(engine_options), inkling2_drafter, inkling2_companions);
     }
     try {

@@ -104,9 +104,8 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
     const std::int32_t value_heads = v.ne[1];
     const std::int32_t width       = q.ne[2];
     const std::int32_t rows        = q.ne[3];
-    const bool registered_heads =
-        qk_heads == 16 && (value_heads == 48 || value_heads == 32 || value_heads == 64);
-    if (!registered_heads || width < 2 || width > 64 || rows <= 0 || rows > kMaximumRows) {
+    if (!detail::gated_delta_net::supports_replay_heads(qk_heads, value_heads) ||
+        width < 2 || width > 64 || rows <= 0 || rows > kMaximumRows) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
     }
     if (states.ne[3] <= 0) {
@@ -157,22 +156,13 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
                               "gated_delta_net_replay_record: tensors must not overlap");
 }
 
-bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
-    const bool geometry_48 = spec.layers == 48 && spec.qk_heads == 16 && spec.value_heads == 48 &&
-                             spec.conv_channels == 10240;
-    const bool geometry_30 = spec.layers == 30 && spec.qk_heads == 16 && spec.value_heads == 32 &&
-                             spec.conv_channels == 8192;
-    const bool geometry_36 = spec.layers == 36 && spec.qk_heads == 16 && spec.value_heads == 48 &&
-                             spec.conv_channels == 10240;
-    const bool geometry_36x64 = spec.layers == 36 && spec.qk_heads == 16 && spec.value_heads == 64 &&
-                                spec.conv_channels == 12288;
-    return geometry_48 || geometry_30 || geometry_36 || geometry_36x64;
-}
-
 void validate_fold_records(const GdnReplayRecords& records) {
     constexpr const char* kOp       = "gdn_replay_fold";
     const GdnReplayRecordSpec& spec = records.spec;
-    if (!is_registered_fold_geometry(spec) || spec.record_capacity <= 0 ||
+    if (!detail::gated_delta_net::supports_replay_heads(spec.qk_heads, spec.value_heads) ||
+        spec.conv_channels != kStateDim * (2 * spec.qk_heads + spec.value_heads) ||
+        spec.layers <= 0 || spec.layers > detail::gated_delta_net::kMaxFoldLayers ||
+        spec.record_capacity <= 0 ||
         spec.record_capacity > kMaximumRows || spec.width < 2 || spec.width > 64 ||
         spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported record geometry");

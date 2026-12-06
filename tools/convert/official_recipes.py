@@ -913,7 +913,14 @@ def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
                 )
 
 
+def loop_adapter(model, recipe, sources):
+    """Retain the A3B adapter's published FP32 representation."""
+    if set(model.components) != {"loop"}:
+        raise ValueError("loop_adapter requires --components loop")
+
+
 RECIPES = {
+    "loop_adapter": loop_adapter,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
     "qwen3_8_27b": qwen3_8_27b,

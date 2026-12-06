@@ -192,8 +192,8 @@ void ProgramImpl::mtp_flush_cell(Lane& lane, std::uint32_t index) {
 // Chooses the resume source for `prompt` in lane `lane`: the deepest affordable snapshot, else the
 // root, or nothing when even the root does not fit now (design §19.3.1, plan §7.1).
 std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::PreparedPromptData& prompt,
-                                                                       const BasePlanImpl& base,
-                                                                       std::uint32_t lane) {
+                                                          const BasePlanImpl& base, std::uint32_t lane,
+                                                          const ResumeStateImpl* replay) {
     pc::PrefixCacheIndex& index = prefix_->index();
     const auto n                = static_cast<std::uint32_t>(prompt.token_ids.size());
     const std::uint32_t E       = binding_pages(base, n);
@@ -250,10 +250,15 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
         // Without free cache resume a request resumes only from prefill-computed state on the
         // prefill-chunk grid (resume_grid): a tap, never an endpoint (its state is decode's).
         const bool grid = !options_.free_cache_resume;
+        const auto own = replay && replay->capture ? prefix_->capture_result(replay->capture) : std::nullopt;
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-            return c.filling_blocks != 0 || prefix::inside_exclusion(c.frontier, spans) ||
-                   (grid && (c.frontier % resume_grid() != 0 ||
-                             index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint));
+            if (c.filling_blocks != 0 || prefix::inside_exclusion(c.frontier, spans)) { return true; }
+            if (own && own->created && own->snapshot == c.snapshot) { return false; }
+            const bool endpoint = index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint;
+            // A sibling may have prefilled this request's output as part of its own prompt.
+            // That tap is not a checkpoint of the original decode arithmetic.
+            if (replay && (c.frontier > replay->prompt_tokens || endpoint)) { return true; }
+            return grid && (c.frontier % resume_grid() != 0 || endpoint);
         });
         // A lane-resident snapshot needs no image restore: its state is still in the lane.
         const std::optional<pc::SnapshotRef> resident =

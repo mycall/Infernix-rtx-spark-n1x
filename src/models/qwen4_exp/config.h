@@ -140,6 +140,7 @@ struct PleConfig {
 };
 
 struct TextConfig {
+    std::uint32_t loop_passes = 1;
     std::uint32_t hidden_size             = 0;
     std::uint32_t vocab_size              = 0;
     std::uint32_t num_hidden_layers       = 0;

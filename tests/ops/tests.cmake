@@ -8,6 +8,7 @@ set(infernix_op_tests
   rmsnorm_pack_tail
   gated_rmsnorm
   l2norm
+  loop_stack
   gated_delta_net
   kimi_delta_attention
   causal_conv1d_silu
@@ -40,6 +41,7 @@ set(infernix_op_family_rmsnorm elementwise)
 set(infernix_op_family_rmsnorm_pack_tail elementwise)
 set(infernix_op_family_gated_rmsnorm elementwise)
 set(infernix_op_family_l2norm elementwise)
+set(infernix_op_family_loop_stack recurrent)
 set(infernix_op_family_gated_delta_net recurrent)
 set(infernix_op_family_kimi_delta_attention recurrent)
 set(infernix_op_family_causal_conv1d_silu recurrent)
@@ -102,6 +104,9 @@ infernix_add_family_op_test(infernix_offloaded_moe_fp8_test FAMILY offloaded_moe
 # staged, forked and CPU-served misses; narrow and wide widths) against the exact host expert, bit for
 # bit, and its combine against the FP64 formula.
 infernix_add_family_op_test(infernix_offloaded_moe_qwen3_5_122b_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_qwen3_5_122b.cu"
+  LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_offloaded_moe_qwen4_35b_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_qwen3_5_122b.cu"
   LIBRARIES infernix_ops)
 # The expert-a4-residual fast paths (two and three NVFP4 terms) at that geometry, 24 to 16,384 columns:

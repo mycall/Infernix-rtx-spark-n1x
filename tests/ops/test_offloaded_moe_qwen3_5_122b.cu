@@ -59,8 +59,6 @@ template <class T> T* device_copy(const std::vector<T>& v) {
     return p;
 }
 
-constexpr moe::ExpertShape kShape = moe::kQwen3_5_122BShape;
-constexpr int H = kShape.hidden;
 constexpr int kExperts = 24, kTopK = 8;
 
 float bf16_float(std::uint16_t bits) {
@@ -105,7 +103,7 @@ RouteOracle route_oracle(const float* column) {
 // FP32 sum of nine products is within 9 * 2^-24 of their magnitudes' sum, so its BF16 output must lie
 // between the BF16 roundings of the FP64 value minus and plus that bound.
 bool combine_ok(const std::vector<std::uint16_t>& outputs, const std::vector<float>& weights, float gate,
-                int columns, int t, int row, std::uint16_t got) {
+                int H, int columns, int t, int row, std::uint16_t got) {
     double sum = 0.0, magnitude = 0.0;
     for (int s = 0; s < kTopK; ++s) {
         const std::size_t entry = static_cast<std::size_t>(t) * kTopK + s;
@@ -124,8 +122,9 @@ bool combine_ok(const std::vector<std::uint16_t>& outputs, const std::vector<flo
     return value >= lo && value <= hi;
 }
 
-void run(int columns, std::mt19937& rng) {
-    const std::uint64_t stride = (kShape.record_bytes() + 4095) / 4096 * 4096;
+void run(moe::ExpertShape shape, int columns, std::mt19937& rng) {
+    const int H = shape.hidden;
+    const std::uint64_t stride = (shape.record_bytes() + 4095) / 4096 * 4096;
     const std::uint64_t pitch  = stride + 4096; // the frame pool's pitch exceeds the record stride
     std::uint8_t* host = nullptr;
     cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&host), stride * kExperts, cudaHostAllocMapped), "cudaHostAlloc");
@@ -133,12 +132,12 @@ void run(int columns, std::mt19937& rng) {
     std::vector<fixtures::Expert> bank;
     std::vector<moe::ExpertScales> scales;
     for (int e = 0; e < kExperts; ++e) {
-        bank.push_back(fixtures::random_a16_expert(rng, kShape));
-        std::memcpy(host + e * stride, bank.back().record.data(), kShape.record_bytes());
+        bank.push_back(fixtures::random_a16_expert(rng, shape));
+        std::memcpy(host + e * stride, bank.back().record.data(), shape.record_bytes());
         scales.push_back(bank.back().scales);
     }
     // The shared expert: its record in device memory, its multipliers after the routed experts'.
-    const fixtures::Expert shared_expert = fixtures::random_a16_expert(rng, kShape);
+    const fixtures::Expert shared_expert = fixtures::random_a16_expert(rng, shape);
     auto* d_shared_record = device_copy(shared_expert.record);
     std::vector<moe::ExpertScales> all_scales = scales;
     all_scales.push_back(shared_expert.scales);
@@ -226,7 +225,7 @@ void run(int columns, std::mt19937& rng) {
                 std::uint16_t* yp[1]       = {&expected[static_cast<std::size_t>(i) * H]};
                 const fixtures::Expert& e =
                     shared ? shared_expert : bank[static_cast<std::size_t>(ids[static_cast<std::size_t>(i)])];
-                moe::expert_forward_a16(moe::best_cpu_isa(), kShape, e.record.data(), e.scales, 1, xp, yp);
+                moe::expert_forward_a16(moe::best_cpu_isa(), shape, e.record.data(), e.scales, 1, xp, yp);
             }
         };
         std::vector<std::thread> threads;
@@ -242,7 +241,7 @@ void run(int columns, std::mt19937& rng) {
     std::uint8_t* d_staging = nullptr;
     cuda_check(cudaMalloc(&d_staging, pitch * 64), "cudaMalloc");
     void* d_workspace = nullptr;
-    cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(kShape, max_jobs, entries, columns,
+    cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(shape, max_jobs, entries, columns,
                                                                                   moe::ExpertActivation::kA16)),
                "cudaMalloc");
     std::uint16_t* d_out = nullptr;
@@ -257,7 +256,7 @@ void run(int columns, std::mt19937& rng) {
     for (auto& e : split_events) { cuda_check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event"); }
     const std::vector<moe::CpuMissService::Layer> layers{{.records = host, .record_stride = stride, .scales = scales.data()}};
     moe::CpuMissService service(layers, {.workers = 6, .max_jobs = 8, .max_columns = 64, .pcie_divisor = 2, .cpus = {},
-                                         .activation = moe::ExpertActivation::kA16, .shape = kShape});
+                                         .activation = moe::ExpertActivation::kA16, .shape = shape});
 
     struct Config {
         int slots;
@@ -290,7 +289,7 @@ void run(int columns, std::mt19937& rng) {
                                               .staging_slots = config.slots};
         source.activation    = moe::ExpertActivation::kA16;
         source.frame_stride  = pitch;
-        source.shape         = kShape;
+        source.shape         = shape;
         source.shared_expert = kExperts;
         source.shared_record = d_shared_record;
         if (config.fork) {
@@ -373,7 +372,7 @@ void run(int columns, std::mt19937& rng) {
                                                   .staging_slots = 64};
             source.activation    = moe::ExpertActivation::kA16;
             source.frame_stride  = pitch;
-            source.shape         = kShape;
+            source.shape         = shape;
             source.shared_expert = kExperts;
             source.shared_record = d_shared_record;
             if (cpu) { source.cpu = service.channel(0); }
@@ -475,7 +474,7 @@ void run(int columns, std::mt19937& rng) {
     std::size_t combine_bad = 0;
     for (int t = 0; t < columns; ++t) {
         for (int r = 0; r < H; ++r) {
-            combine_bad += !combine_ok(expected, weights, gate[static_cast<std::size_t>(t)], columns, t, r,
+            combine_bad += !combine_ok(expected, weights, gate[static_cast<std::size_t>(t)], H, columns, t, r,
                                        got_y[static_cast<std::size_t>(t) * H + r]);
         }
     }
@@ -513,11 +512,19 @@ INFERNIX_OP_TEST(offloaded_moe_qwen3_5_122b) {
     // variants), mixed calls (24 and 64, the ring's widest: some experts above eight columns, others
     // below; the shared job wide), 65 (narrow experts on the one-pass kernels) and a prefill chunk (160:
     // every expert on the wide route; the large dispatch path).
-    for (const int columns : {1, 2, 3, 5, 8, 24, 64, 65, 160}) { run(columns, rng); }
+    for (const int columns : {1, 2, 3, 5, 8, 24, 64, 65, 160}) { run(moe::kQwen3_5_122BShape, columns, rng); }
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
     }
     std::printf("offloaded_moe at Qwen3.5-122B-A10B's geometry: all checks passed\n");
     return 0;
+}
+
+// The two decode widths of Qwen4-35B-A3B's offloaded walk interleave: the same exact W4A16 expert must
+// give the same BF16 rows when it hits a device frame, stages through the fork, or misses to CPU.
+INFERNIX_OP_TEST(offloaded_moe_qwen4_35b) {
+    std::mt19937 rng(20261205);
+    for (const int columns : {1, 2}) { run(moe::kQwen4_35BShape, columns, rng); }
+    return g_failures != 0;
 }

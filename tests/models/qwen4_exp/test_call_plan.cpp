@@ -80,6 +80,14 @@ bool contains(const std::vector<std::uint32_t>& v, std::uint32_t x) { return std
 int main() {
     try {
         const q4::CallCost cost = production_cost(4096);
+        // A partial final prompt chunk, three generated positions, a forced span and more decode.
+        const std::vector<q4::WideCall> wide{{0, 256}, {256, 362}, {365, 370}};
+        check(q4::replay_ends(wide, 0, 372) ==
+                  std::vector<std::uint32_t>{256, 362, 363, 364, 365, 370, 371, 372},
+              "root replay preserves chunk and forced arithmetic and decodes generated positions individually");
+        check(q4::replay_ends(wide, 362, 364) == std::vector<std::uint32_t>{363, 364},
+              "a restored prompt frontier replays only the consumed output");
+        check(q4::replay_ends(wide, 365, 365).empty(), "a complete restore has no calls");
         // Cold grid and a resume's shifted grid, no taps.
         check(q4::plan_calls(0, 10000, 4096, {}, cost).ends == std::vector<std::uint32_t>{4096, 8192, 10000},
               "F = 0 without taps is today's grid");

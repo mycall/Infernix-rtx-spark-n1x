@@ -269,7 +269,7 @@ public:
     // A ticket demand() returns when a round has demanded more records than it can track (wait
     // then reports ENOBUFS).
     static constexpr std::uint32_t kNoTicket = 0xFFFFFFFFU;
-    // Every key can be demanded once per round (a layer call reads each of its experts once).
+    // One demand per expert per layer call, including repeated visits to a physical layer.
     [[nodiscard]] std::uint32_t ticket_capacity() const noexcept { return ticket_capacity_; }
     // Why the agent thread stopped (an error of the read queue itself, not a failed read); empty
     // while it runs. Its pending and later demands then fail at once instead of waiting, and the
@@ -284,6 +284,7 @@ private:
         std::uint64_t submitted_ns = 0;
         bool resident = false;       // the key was already in RAM: nothing read, nothing to admit
         bool recycled = false;       // its slot was reused for a later demand of the round
+        std::uint32_t cpu_readers = 0; // service-thread demands not yet balanced by done()
         std::int32_t fetch = -1;     // its index in the fetch request it belongs to (-1: a CPU demand)
         const std::uint8_t* copy_from = nullptr; // a fetch of an unpinned record: copied, never admitted
         const std::uint8_t* bytes     = nullptr; // the record once landed (state 1)
@@ -401,7 +402,9 @@ private:
     std::uint32_t prefill_pending_ = 0;
     std::condition_variable prefill_done_;
     std::atomic<std::uint32_t> in_flight_{0}; // demands and prefill reads not yet completed
-    std::vector<std::uint32_t> round_ticket_of_key_; // ticket + 1 of a key demanded this round, 0 none
+    // Latest demand (ticket + 1) or 0. CPU and fetch threads publish independently; only an
+    // unrecycled CPU ticket may be reused by the CPU. A GPU fetch owns its own consumed frontier.
+    std::vector<std::uint32_t> round_ticket_of_key_;
     // Stream slots: the lent tier slots (stream slot s is slot stream_slot_[s]), queued reads
     // (key, stream slot), the free stream slots (all guarded by mutex_), and each stream slot's
     // state (0 pending, 1 landed, 2 failed).

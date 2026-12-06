@@ -115,10 +115,10 @@ void test_row_output() {
 
 // ---------------------------------------------------------------------------- experts
 //
-// Every expert check runs at both registered geometries (w4a4_expert.h): Qwen3.8-Flash-Next's
-// H 2560 / I 640 and Qwen3.5-122B-A10B's H 3072 / I 1024.
+// Exact W4A16 banks include Flash-Next (2560/640), Qwen3.5-122B-A10B (3072/1024),
+// and Qwen4-35B-A3B (2048/512).
 
-constexpr moe::ExpertShape kShapes[] = {moe::kFlashNextShape, moe::kQwen3_5_122BShape};
+constexpr moe::ExpertShape kShapes[] = {moe::kFlashNextShape, moe::kQwen3_5_122BShape, moe::kQwen4_35BShape};
 
 std::vector<std::uint16_t> run(moe::CpuIsa isa, const moe::ExpertShape& shape, const Expert& e,
                                const std::vector<std::uint16_t>& x, int ncols) {

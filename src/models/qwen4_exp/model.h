@@ -29,6 +29,7 @@ struct InstanceInfo {
     artifact::ArtifactId artifact_id{};
     // The DFlash2 companion artifact's id (--draft-model), when one is loaded.
     std::optional<artifact::ArtifactId> draft_artifact_id;
+    std::optional<artifact::ArtifactId> loop_artifact_id;
 };
 
 class LoadPlan;
@@ -52,9 +53,7 @@ public:
     [[nodiscard]] const std::optional<ExpertStore>& expert_store() const noexcept { return expert_store_; }
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
-    [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
-        return backing_.stats();
-    }
+    [[nodiscard]] artifact::MaterializationStats storage_stats() const noexcept;
     // With vision offload: the pinned tower and its staging layout (no evictable pool: the encode
     // window borrows device memory from the expert cache, design §19.3.2).
     [[nodiscard]] const std::optional<qwen3_5::VisionOverlayAssets>& overlay_vision() const noexcept {
@@ -67,11 +66,13 @@ private:
     Model(Config config, LoadOptions options, TextWeights weights, std::vector<BoundWeight> bound,
           std::vector<ExpertBank> banks, FrontendResources resources, InstanceInfo info,
           std::optional<qwen3_5::VisionOverlayAssets> overlay_vision, artifact::MaterializedArtifact backing,
-          std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing);
+          std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing,
+          std::optional<artifact::MaterializedArtifact> loop_backing);
 
     // Borrowers are declared after the backing they view, so they are destroyed first.
     artifact::MaterializedArtifact backing_;
     std::optional<artifact::MaterializedArtifact> draft_backing_; // the DFlash2 companion's weights
+    std::optional<artifact::MaterializedArtifact> loop_backing_;
     std::optional<ExpertStore> expert_store_; // the streamed banks' multipliers back banks_
     Config config_;
     LoadOptions options_;

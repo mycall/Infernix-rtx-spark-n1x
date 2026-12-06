@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/program/prefix/state_image.h"
+#include "models/qwen4_exp/execution/loop_visits.h"
 
 #include "core/device.h"
 
@@ -107,7 +108,14 @@ StateImageSpec state_image_spec(const TextConfig& c, bool mtp, KvCacheStorage st
         throw std::invalid_argument("Qwen4Exp state image: the GDN state is FP32, BF16 or FP16");
     }
     StateImageSpec spec;
-    spec.layer_types         = c.layer_types;
+    if (c.loop_passes == 1) {
+        spec.layer_types = c.layer_types;
+    } else {
+        spec.layer_types.reserve(execution::visit_count(c));
+        for (std::uint32_t visit = 0; visit < execution::visit_count(c); ++visit) {
+            spec.layer_types.push_back(c.layer_types[execution::layer_visit(c, visit).layer]);
+        }
+    }
     spec.ple_layer           = c.ple.layer;
     spec.gdn_recurrent_bytes = static_cast<std::size_t>(c.gdn.key_head_dim) * c.gdn.value_head_dim * c.gdn.value_heads *
                                ((gdn_state == DType::BF16 || gdn_state == DType::FP16) ? 2U : sizeof(float));

@@ -11,9 +11,8 @@
 //            state at its frontier and the resume restores it, so both outputs equal their solo
 //            runs (greedy) and the younger request reports a snapshot restore.
 //   replay   The younger request does not publish (allow_prefix_reuse = false): its resume replays
-//            the ledger from the root without sampling. Its output keeps every token committed
-//            before the pause, completes at full length and reports a replay restore; the tokens
-//            after the pause may differ from the solo run (prefill arithmetic), which is reported.
+//            the ledger from the root without sampling. All output tokens, including subsequent
+//            decode tokens, must match its isolated run on the reproducible route.
 //
 // The DFlash2 mode (INFERNIX_QWEN4_DFLASH2 names the drafter companion) adds dflash2-pairs: the two
 // residents decode in two-row DFlash2 rounds until the pause, so the exact scenario also checks that
@@ -25,6 +24,7 @@
 //            again, reports each token once, and equals its solo run.
 //
 //   infernix_qwen4_exp_preemption_real_test [--mtp] [--plain] [--dflash2]
+//   INFERNIX_TMP_DECODE_SHARE=1 infernix_qwen4_exp_preemption_real_test --prompt-interleave
 //   (default: plain and MTP, and DFlash2 when INFERNIX_QWEN4_DFLASH2 is set)
 
 #include "kv_cache_storage.h"
@@ -37,6 +37,7 @@
 #include <exception>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -85,6 +86,7 @@ int run_mode(const char* artifact, const char* ngram, Mode mode, const char* dra
                                                         : "plain decode");
     infernix::EngineOptions options;
     options.artifact_path = artifact;
+    if (const char* loop = std::getenv("INFERNIX_QWEN4_LOOP_ADAPTER")) { options.loop_adapter = loop; }
     if (ngram != nullptr) { options.ngram_volume_path = ngram; }
     options.max_context = 4096;
     // 40 pages of 64 tokens: both prompts bind (2 x 17 pages) but both extents (2 x 26: 1,024 +
@@ -159,24 +161,29 @@ int run_mode(const char* artifact, const char* ngram, Mode mode, const char* dra
         failures += check(rb.scheduling.replay_restores >= 1 && rb.scheduling.replayed_tokens >= kPrompt,
                           "B resumes by replaying its ledger");
         failures += check(rb.generated_token_ids.size() == kOutputs, "B completes every token");
+        failures += check(rb.generated_token_ids == solo_b, "B equals its solo run after replay (first difference at " +
+                                                              std::to_string(kept) + ")");
     }
     return failures;
 }
 
-int run_prompt_pause(const char* artifact, const char* ngram) {
-    std::printf("== plain decode, B paused inside its prompt\n");
+int run_prompt_pause(const char* artifact, const char* ngram, bool require_prompt_pause) {
+    std::printf("== plain decode, long B prompt, %s\n",
+                require_prompt_pause ? "interleaved decode share" : "default decode scheduling");
     // The pool is 62 pages of 64 tokens and the prefix cache's 2 lane pages: the 64 pages mapped at startup
     // (kKvBaseTokens), so no binding waits for the pool to grow from the expert frames (a refused growth defers a
-    // fresh binding until the resident finishes). A (1,083 tokens) binds its prompt and one round: 17 pages,
-    // through 1,088 positions; B (2,944 tokens) binds the other 47. A's round past 1,088 positions, about 4 tokens
-    // into its decode, pauses B, the younger, a few of its 12 prefill calls in (one A round runs between calls).
-    constexpr std::uint32_t kShort = 1083, kLong = 2944, kChunk = 256, kShortOutputs = 400, kLongOutputs = 32;
+    // fresh binding until the resident finishes). A's first 17 pages reach position 1,088.
+    // Submit B when A starts decoding, with eight positions before A needs another page.
+    // B binds the remaining 47 pages. With the interleaved decode share, A keeps decoding
+    // between B's prefill calls. The default scheduler gives B's prefill priority.
+    constexpr std::uint32_t kShort = 1080, kLong = 2944, kShortOutputs = 400, kLongOutputs = 32;
     infernix::EngineOptions options;
     options.artifact_path = artifact;
+    if (const char* loop = std::getenv("INFERNIX_QWEN4_LOOP_ADAPTER")) { options.loop_adapter = loop; }
     if (ngram != nullptr) { options.ngram_volume_path = ngram; }
     options.max_context          = 4096;
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(62U * 64U);
-    options.prefill_chunk        = kChunk;
+    options.prefill_chunk        = 128;
     const char* kv               = std::getenv("INFERNIX_QWEN4_KV");
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv)
                                                  : infernix::KvCacheStorage::Int8Group64;
@@ -197,13 +204,31 @@ int run_prompt_pause(const char* artifact, const char* ngram) {
     const auto solo_b = engine.generate(engine.prepare_tokens(prompt_b), request(kLongOutputs)).generated_token_ids;
 
     // B publishes nothing, so its pause leaves no state behind and it resumes from the root.
-    auto a = engine.submit(engine.prepare_tokens(prompt_a), request(kShortOutputs));
-    auto b = engine.submit(engine.prepare_tokens(prompt_b), request(kLongOutputs));
+    auto prepared_b = engine.prepare_tokens(prompt_b);
+    std::optional<infernix::GenerationHandle> b;
+    bool paused_in_prompt = false;
+    infernix::GenerationObservationOptions observe_b;
+    observe_b.scheduling = [&](const infernix::GenerationSchedulingObservation& event) {
+        if (event.transition == infernix::GenerationSchedulingTransition::PauseStarted) {
+            paused_in_prompt |= event.request_prefill_tokens > 0 && event.request_prefill_tokens < kLong &&
+                                event.request_decode_tokens == 0;
+            std::printf("  B at pause: %llu prompt tokens, %llu generated\n",
+                        static_cast<unsigned long long>(event.request_prefill_tokens),
+                        static_cast<unsigned long long>(event.request_decode_tokens));
+        }
+    };
+    infernix::GenerationObservationOptions observe_a;
+    observe_a.first_token = [&](const infernix::GenerationFirstTokenObservation&) {
+        b.emplace(engine.submit(std::move(prepared_b), request(kLongOutputs),
+                                infernix::OutputConsumerMode::Aggregate, std::move(observe_b)));
+    };
+    auto a = engine.submit(engine.prepare_tokens(prompt_a), request(kShortOutputs),
+                           infernix::OutputConsumerMode::Aggregate, std::move(observe_a));
     std::optional<infernix::GenerationResult> ra, rb;
     std::string error;
     try {
         ra = a.wait();
-        rb = b.wait();
+        if (b) { rb = b->wait(); }
     } catch (const std::exception& failure) { error = failure.what(); }
     failures += check(error.empty() && ra && rb, "both requests complete" + (error.empty() ? "" : ": " + error));
     if (!rb) { return failures; }
@@ -219,8 +244,7 @@ int run_prompt_pause(const char* artifact, const char* ngram) {
                 ra->timings.first_token_seconds, ra->timings.decode_seconds, rb->timings.first_token_seconds,
                 rb->timings.prompt_wall_seconds);
     failures += check(rb->scheduling.preemptions >= 1, "B is paused");
-    // A pause after B's first token would resume by replaying its ledger.
-    failures += check(rb->scheduling.replay_restores == 0, "B is paused inside its prompt");
+    if (require_prompt_pause) { failures += check(paused_in_prompt, "B is paused inside its prompt"); }
     failures += check(rb->computed_prefill_tokens == kLong, "B's prompt is counted once");
     failures += check(rb->generated_token_ids == solo_b, "B equals its solo run (first difference at " +
                                                              std::to_string(common_prefix(rb->generated_token_ids, solo_b)) + ")");
@@ -238,7 +262,7 @@ int main(int argc, char** argv) {
     const char* ngram   = std::getenv("INFERNIX_QWEN4_NGRAM");
     const char* drafter = std::getenv("INFERNIX_QWEN4_DFLASH2");
     const bool has_drafter = drafter != nullptr && *drafter != '\0';
-    bool plain = true, mtp = true, dflash2 = has_drafter;
+    bool plain = true, mtp = true, dflash2 = has_drafter, prompt_interleave = false;
     if (argc > 1) {
         plain = mtp = dflash2 = false;
         for (int i = 1; i < argc; ++i) {
@@ -246,6 +270,7 @@ int main(int argc, char** argv) {
             if (arg == "--plain") { plain = true; }
             if (arg == "--mtp") { mtp = true; }
             if (arg == "--dflash2") { dflash2 = true; }
+            if (arg == "--prompt-interleave") { prompt_interleave = true; }
         }
     }
     if (dflash2 && !has_drafter) {
@@ -256,8 +281,9 @@ int main(int argc, char** argv) {
         int failures = 0;
         if (plain) {
             failures += run_mode(artifact, ngram, Mode::Plain);
-            failures += run_prompt_pause(artifact, ngram);
+            failures += run_prompt_pause(artifact, ngram, false);
         }
+        if (prompt_interleave) { failures += run_prompt_pause(artifact, ngram, true); }
         if (mtp) { failures += run_mode(artifact, ngram, Mode::Mtp); }
         if (dflash2) { failures += run_mode(artifact, ngram, Mode::DFlash2Pairs, drafter); }
         std::printf(failures == 0 ? "all preemption checks passed\n" : "%d preemption check(s) failed\n", failures);

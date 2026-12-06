@@ -9,10 +9,12 @@
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen4_exp/model.h"
 #include "infernix/ops/ggml_linear.h"
+#include "infernix/ops/loop.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "infernix/ops/rope.h"
 #include "infernix/ops/weight_input.h"
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <variant>
@@ -151,6 +153,12 @@ public:
     std::optional<Weight> output_head_screen;
     HyperConnectionParameters final_mixer;
     std::vector<BlockParameters> layers;
+    // Each extra pass selects immutable rows from the checkpoint's gate tables.
+    struct LoopPass {
+        ops::LoopEntry entry;
+        std::array<ops::LoopMixer, 4> mixers;
+    };
+    std::vector<LoopPass> loop;
     std::optional<MtpParameters> mtp;
     std::optional<DFlash2Parameters> dflash2;
     DraftHeadParameters draft_head;

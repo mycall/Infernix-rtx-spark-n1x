@@ -938,23 +938,23 @@ bool FastPathSelection::selected(FastPath path) const noexcept {
     return std::find(paths.begin(), paths.end(), path) != paths.end();
 }
 
+namespace {
+// Arithmetic selected by the call width, expert occupancy or the other rows of the round.
+bool request_dependent_arithmetic(FastPath path) {
+    return path == FastPath::Q8SlicedK || path == FastPath::ExpertA4Residual ||
+           path == FastPath::ExpertA4Residual3 || path == FastPath::ExpertA4ResidualDecode ||
+           path == FastPath::ExpertA4OmmaNarrow || path == FastPath::Fp8A8Pair ||
+           path == FastPath::Fp8A8PairBlock32 || path == FastPath::Mxfp8A8 ||
+           path == FastPath::Nvfp4A4Pair || path == FastPath::GgmlBf16Prefill ||
+           path == FastPath::F16AccumulatePrefill || path == FastPath::RouterMma ||
+           path == FastPath::ScreenedLmHead;
+}
+} // namespace
+
 bool FastPathSelection::request_invariant() const noexcept {
     return std::none_of(paths.begin(), paths.end(), [](FastPath path) {
-        // q8-sliced-k picks its reduction order by the round's column count, so a decode column's bits
-        // depend on the other requests of its round.
-        // expert-a4-residual (either term count, and its narrow form) routes an expert, and fp8-a8-pair
-        // (either scale grain) a dense problem, by its column count in the call, which batched rounds share
-        // between requests. ggml-bf16-prefill routes a prompt's GGUF projections by its calls' widths, whose
-        // boundaries prefix-cache resumes move; f16-accumulate-prefill likewise its FP8 and MXFP8 projections,
-        // and router-mma the router. screened-lm-head screens a round only when every row of it may be screened.
         return path == FastPath::AdaptiveSpeculation || path == FastPath::DFlash2Pairs ||
-               path == FastPath::FreeCacheResume || path == FastPath::Preemption || path == FastPath::Q8SlicedK ||
-               path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3 ||
-               path == FastPath::ExpertA4ResidualDecode || path == FastPath::ExpertA4OmmaNarrow ||
-               path == FastPath::Fp8A8Pair || path == FastPath::Fp8A8PairBlock32 ||
-               path == FastPath::Mxfp8A8 || path == FastPath::Nvfp4A4Pair ||
-               path == FastPath::GgmlBf16Prefill || path == FastPath::F16AccumulatePrefill ||
-               path == FastPath::RouterMma || path == FastPath::ScreenedLmHead;
+               path == FastPath::FreeCacheResume || path == FastPath::Preemption || request_dependent_arithmetic(path);
     });
 }
 
@@ -970,7 +970,8 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
     if (selected(FastPath::GgmlBf16Prefill)) { prefill = prefill | ops::LinearRoutes::GgmlBf16Wide; }
     if (selected(FastPath::F16AccumulatePrefill)) { prefill = prefill | ops::LinearRoutes::F16Accumulate; }
     if (selected(FastPath::Mxfp8A8)) { prefill = prefill | ops::LinearRoutes::Mxfp8A8; }
-    return {.dense_routes          = routes,
+    return {.invariant_decode      = std::none_of(paths.begin(), paths.end(), request_dependent_arithmetic),
+            .dense_routes          = routes,
             .prefill_routes        = prefill,
             .gdn_conv_fused        = selected(FastPath::GdnConvFused),
             .qsa_prepare_fused     = selected(FastPath::QsaPrepareFused),
@@ -1053,6 +1054,7 @@ A8Routes a8_activation_routes(const execution::Parameters& parameters, const Fas
 }
 
 void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {
+    if (any()) { fast.invariant_decode = false; }
     if (ggml_dense) { fast.dense_routes = fast.dense_routes | ops::LinearRoutes::GgmlA8; }
     fast.a8_experts      = ggml_experts || nvfp4_experts;
     fast.a8_experts_wide = experts_prefill && fast.a8_experts; // the wide route needs the narrow one

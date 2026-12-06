@@ -374,6 +374,8 @@ int main(int argc, char** argv) {
 
         infernix::EngineOptions engine_options;
         engine_options.artifact_path            = cli.artifact_path;
+        engine_options.loop_adapter             = cli.loop_adapter;
+        engine_options.loop_passes              = cli.loop_passes;
         engine_options.lora_path                = cli.lora_path;
         engine_options.ablate_sidecar_path      = cli.ablate_sidecar_path;
         engine_options.chat_template_path       = cli.chat_template_path;

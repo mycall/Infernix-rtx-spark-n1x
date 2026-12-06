@@ -54,7 +54,8 @@ std::size_t ProgramImpl::walk_bytes(std::uint32_t tokens, std::size_t chunks) co
     // The residual stream, every chunk's io image, and an MoE group's input (xm BF16 [H, columns],
     // inject FP32 [S, columns]).
     const std::size_t moe = static_cast<std::size_t>(kWalkMoeColumns) * (2ULL * c_.hidden_size + 4ULL * c_.hc.streams);
-    return walk_align(2ULL * static_cast<std::size_t>(width_) * tokens) + chunks * walk_align(io_layout_.bytes) +
+    const std::size_t stacks = c_.loop_passes > 1 ? 3U : 1U; // live residual, anchor, preceding core exit
+    return stacks * walk_align(2ULL * static_cast<std::size_t>(width_) * tokens) + chunks * walk_align(io_layout_.bytes) +
            walk_align(moe);
 }
 
@@ -82,7 +83,9 @@ std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
     // last call after it, the two walk: as its own call the last one stages its misses again right after the
     // streamed call (FP4-Local pp16413, a 29-token last call after 16,384 tokens: 299 ms, mostly CPU-served
     // misses; walked 6,999 -> 7,684 tok/s, 2026-10-30; pp4125 on IQ3_S and Dense8 1.000x, 2026-10-27).
-    const bool one_then_last = end - first == 1U && end + 1 == lane.calls.size() && lane.calls[end] - from >= kWalkJoinMinTokens;
+    // Replay can append generated positions after the prompt. Preserve the prompt's walk boundary.
+    const bool prompt_tail = end < lane.calls.size() && lane.calls[end] == lane.prompt_tokens;
+    const bool one_then_last = end - first == 1U && prompt_tail && lane.calls[end] - from >= kWalkJoinMinTokens;
     if (end - first < 2U && !one_then_last) { return first; }
     // The prompt's last call, too narrow to stream, joins a
     // span of streamed calls (as its own MoE group, walk_begin), so its experts are read from the span's ring
@@ -90,7 +93,7 @@ std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
     // fan-out's questions) inside a running span, where a sibling cannot coalesce (prefix_await_sibling). pp16413:
     // IQ3_S +4.1 %, Dense8 +0.06 % (2026-10-28). A one-token last call stays its own call: as a walk chunk it
     // gave run-dependent bits on the reproducible route (resume_width_real r 1008 L 1025; 2-116 tokens equal).
-    if (end + 1 == lane.calls.size() && lane.calls[end] - from >= kWalkJoinMinTokens &&
+    if (prompt_tail && lane.calls[end] - from >= kWalkJoinMinTokens &&
         total + (lane.calls[end] - from) <= kWalkMaxTokens) {
         total += lane.calls[end] - from;
         ++end;
@@ -134,7 +137,8 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
     }
     walk_.io_stride      = walk_align(io_layout_.bytes);
     walk_.residual_bytes = walk_align(2ULL * static_cast<std::size_t>(width_) * static_cast<std::size_t>(offset));
-    walk_.moe_offset     = walk_.residual_bytes + n * walk_.io_stride;
+    walk_.io_offset      = walk_.residual_bytes * (c_.loop_passes > 1 ? 3 : 1);
+    walk_.moe_offset     = walk_.io_offset + n * walk_.io_stride;
     // MoE groups: consecutive chunks while their columns fit kWalkMoeColumns and the arena the calls
     // run in (WideWork of the span's widest chunk: the wide arena when it exceeds the static one's). A
     // chunk too narrow to stream (the prompt's last, walk_span_end) is a group of its own, so its router
@@ -153,7 +157,7 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
         c = e;
     }
     walk_.layers_per_step =
-        static_cast<std::uint32_t>((c_.num_hidden_layers + n - 1) / n); // about one call's work per step
+        static_cast<std::uint32_t>((execution::visit_count(c_) + n - 1) / n); // about one call's work per step
     walk_.mtp.assign(n, std::nullopt);
     walk_.vision.assign(n, std::nullopt);
     walk_.mtp_vision.assign(n, {});
@@ -180,7 +184,7 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
     };
     if (cpu_service_) { cpu_service_->wake(); }
     residency_->before_round(s, /*landing=*/false, /*walking=*/false, kStreamReadSlots);
-    expert_stream_->begin(ring_span(), residency_->host_table(), s, /*gated=*/false, /*ssd=*/true);
+    expert_stream_->begin(ring_span(), stream_residency(), s, /*gated=*/false, /*ssd=*/true);
     tier_losses_at_span_ = tier_losses();
     // The first span's later chunks read their n-gram rows here, chunk by chunk: a worker reading them
     // while chunk 0 ran (candidates §8.3 GX-08) measured flat (prefill is compute-bound; removed 2026-10-28).
@@ -196,7 +200,7 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
         std::optional<execution::MtpChunk> chunk = stage_mtp_chunk(lane, index, b, w);
         const execution::VisionInput* vision     = stage_vision(lane, static_cast<std::uint32_t>(b), w);
         std::byte* host_slot = host_area + c * walk_.io_stride;
-        std::byte* slot      = area + walk_.residual_bytes + c * walk_.io_stride;
+        std::byte* slot      = area + walk_.io_offset + c * walk_.io_stride;
         const std::size_t prefix = io_prefix(w, /*allow_mapped_cache=*/false);
         const bool has_tail      = chunk.has_value() || vision != nullptr;
         if (prefetched) {
@@ -322,7 +326,7 @@ void ProgramImpl::walk_prefetch_rows(Lane& lane, std::uint32_t index, std::size_
 
 // Chunk c's call as the Forward reads it.
 execution::ForwardBatch ProgramImpl::walk_batch(std::size_t c) {
-    std::byte* slot      = walk_area() + walk_.residual_bytes + c * walk_.io_stride;
+    std::byte* slot      = walk_area() + walk_.io_offset + c * walk_.io_stride;
     const std::int32_t w = walk_.widths[c];
     execution::ForwardBatch fb = io_batch(slot, 1, w, 1);
     fb.host_slots      = std::span<const std::int32_t>(&walk_.host_slot, 1);
@@ -365,9 +369,10 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
     Tensor xm(moe + first * 2ULL * H, DType::BF16, {H, w});
     Tensor inject(inject_base + first * 4ULL * S, DType::FP32, {S, w});
     execution::ForwardBatch fb = walk_batch(c);
-    if (dflash2_ && plan_.dflash2_config->causal && l > 0) {
+    const auto v = execution::layer_visit(c_, l);
+    if (dflash2_ && plan_.dflash2_config->causal && v.final_visit && v.layer > 0) {
         const auto& taps = plan_.dflash2_config->target_layer_ids;
-        if (std::find(taps.begin(), taps.end(), l - 1U) != taps.end()) {
+        if (std::find(taps.begin(), taps.end(), v.layer - 1U) != taps.end()) {
             const std::int32_t T    = walk_.offsets.back() + walk_.widths.back();
             const std::int32_t from = T - std::min(T, static_cast<std::int32_t>(plan_.dflash2_config->window));
             const std::int32_t lo   = walk_.offsets[c];
@@ -382,6 +387,13 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
     Tensor residual            = walk_residual(c, c + 1);
     forward_->begin_call(fb, nullptr);
     if (l == 0) { forward_->embed(fb, residual); }
+    if (c_.loop_passes > 1) {
+        Tensor anchor = residual;
+        anchor.data = static_cast<std::byte*>(residual.data) + walk_.residual_bytes;
+        Tensor previous = residual;
+        previous.data = static_cast<std::byte*>(anchor.data) + walk_.residual_bytes;
+        forward_->enter_loop_visit(l, residual, anchor, previous);
+    }
     forward_->layer_mixer(l, fb, residual, xm, inject);
     walk_capture(c, l); // the layer's state (the MoE writes none) at the chunk's end
 }
@@ -390,7 +402,7 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
 // prompt's last chunk, the logits.
 void ProgramImpl::walk_moe(std::size_t g, std::uint32_t l) {
     const auto [first, end]    = walk_.groups[g];
-    const std::uint32_t L      = c_.num_hidden_layers;
+    const std::uint32_t L      = execution::visit_count(c_);
     const std::int32_t H       = static_cast<std::int32_t>(c_.hidden_size), S = static_cast<std::int32_t>(c_.hc.streams);
     Tensor residual            = walk_residual(first, end);
     const std::int32_t columns = residual.ne[1];
@@ -402,7 +414,10 @@ void ProgramImpl::walk_moe(std::size_t g, std::uint32_t l) {
     const execution::ForwardBatch fb = walk_batch(end - 1);
     forward_->begin_call(fb, nullptr);
     forward_->layer_moe(l, fb, xm, inject, residual, walk_.widths[end - 1]);
-    if (dflash2_ && !plan_.dflash2_config->causal) { dflash2_walk_features(first, end, l, residual); }
+    if (dflash2_ && !plan_.dflash2_config->causal) {
+        const auto v = execution::layer_visit(c_, l);
+        if (v.final_visit) { dflash2_walk_features(first, end, v.layer, residual); }
+    }
     if (l + 1 < L) { return; }
     const bool prompt_end = walk_.end_call == lanes_[walk_.lane].calls.size();
     for (std::size_t c = first; c < end; ++c) {
@@ -496,12 +511,12 @@ std::uint32_t ProgramImpl::walk_step_layers(std::uint32_t index) const noexcept 
     if (!decoding) { return walk_.layers_per_step; }
     std::uint64_t tokens = 0;
     for (const auto w : walk_.widths) { tokens += static_cast<std::uint64_t>(w); }
-    const std::uint64_t layers = tokens == 0 ? 1 : static_cast<std::uint64_t>(c_.num_hidden_layers) * walk_step_tokens_ / tokens;
+    const std::uint64_t layers = tokens == 0 ? 1 : static_cast<std::uint64_t>(execution::visit_count(c_)) * walk_step_tokens_ / tokens;
     return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(layers, 1, walk_.layers_per_step));
 }
 
 PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::time_point start) {
-    const std::uint32_t L = c_.num_hidden_layers;
+    const std::uint32_t L = execution::visit_count(c_);
     std::uint32_t tokens  = 0;
     for (const auto w : walk_.widths) { tokens += static_cast<std::uint32_t>(w); }
     // The first step already ran layer 0 while staging.
@@ -547,6 +562,10 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
     // The span is enqueued: the lane's state is at its end in every layer.
     const std::int32_t begin = walk_.begins.back(), width = walk_.widths.back();
     const bool last          = walk_.end_call == lane.calls.size();
+    for (std::size_t i = 0; i < walk_.widths.size(); ++i) {
+        const auto first = static_cast<std::uint32_t>(walk_.begins[i]);
+        remember_wide_call(lane, first, first + static_cast<std::uint32_t>(walk_.widths[i]));
+    }
     lane.state_tokens = lane.calls[walk_.end_call - 1];
     lane.next_call    = walk_.end_call;
     if (track_routes()) { residency_->enqueue_route_download(device_.stream, width); }
