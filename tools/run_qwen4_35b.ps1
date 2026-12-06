@@ -7,6 +7,9 @@ param(
     [ValidateSet('plain','mtp','dflash2')][string]$Backend,
     [string]$LoopAdapter,
     [ValidateRange(1,3)][int]$LoopPasses,
+    [ValidateSet('off','stop','conclude')][string]$ReasoningLoop = 'conclude',
+    [ValidateRange(1,2147483647)][int]$DefaultThinkingBudget,
+    [switch]$NoThinkingAnswerRoom,
     [ValidateRange(0,63)][int]$NgramDraftTokens = 31,
     [switch]$Reproducible,
     [string]$DraftPath = (Join-Path $HOME 'models/Qwen4-35B-A3B-DFlash2-Infernix/Qwen4-35B-A3B-DFlash2-Infernix.infernix')
@@ -40,10 +43,17 @@ $options = @(
     '--ngram-volume', $ngram, '--ngram-residency', 'volume', '--ngram-cache-mib', '256',
     '--max-context', '262144', '--kv-capacity', '524288', '--prefill-chunk', '16384',
     '--pending-timeout-ms', '300000', '--preserve-thinking', '--restore-tool-reasoning',
-    '--reasoning-loop', 'conclude', '--tolerant-tool-calls',
+    '--reasoning-loop', $ReasoningLoop.ToLowerInvariant(), '--tolerant-tool-calls',
     '--default-max-tokens', '32768', '--host', '127.0.0.1', '--port', $Port
 ) + $profileOptions
-if ($PSBoundParameters.ContainsKey('LoopPasses') -and !$LoopAdapter) { throw '-LoopPasses requires -LoopAdapter.' }
+if ($PSBoundParameters.ContainsKey('DefaultThinkingBudget')) {
+    $options += @('--default-thinking-budget', $DefaultThinkingBudget)
+}
+if ($NoThinkingAnswerRoom) { $options += '--no-thinking-answer-room' }
+if ($LoopPasses -gt 1 -and !$LoopAdapter) {
+    if ($flashNext) { throw 'Supply a compatible -LoopAdapter for the selected model.' }
+    $LoopAdapter = Join-Path $HOME 'models/Looped-Qwen4-35B-A3B/Qwen4-35B-A3B-step40-loop.infernix'
+}
 if ($LoopAdapter) {
     $options += @('--loop-adapter', (Get-Item -LiteralPath $LoopAdapter).FullName)
     if ($PSBoundParameters.ContainsKey('LoopPasses')) { $options += @('--loop-passes', $LoopPasses) }

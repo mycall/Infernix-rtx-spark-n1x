@@ -71,7 +71,13 @@ python -m tools.convert --model $base --components loop --recipe loop_adapter --
 .\tools\run_qwen4_35b.ps1 -LoopAdapter $adapter
 ```
 
-The launcher defaults to DFlash2 and the adapter's three passes. Select `-LoopPasses 1` for stock execution with the sidecar attached. Use `-Backend plain` for target-only decoding, or `-Backend mtp -NgramDraftTokens 0` for the bundled MTP head alone. Each mode uses the same PLE volume. `-Reproducible` selects deterministic execution with A16 expert inputs. The CLI and server accept `--loop-adapter FILE` and `--loop-passes 1|2|3`.
+The Qwen4 launcher defaults to stock DFlash2. Use `-LoopPasses 2` or `-LoopPasses 3` to load the converted step-40 adapter at the path above. Use `-LoopAdapter` to supply a different path. An explicitly supplied adapter defaults to three passes. Combining it with `-LoopPasses 1` runs stock execution with the sidecar attached. Use `-Backend plain` for target-only decoding, or `-Backend mtp -NgramDraftTokens 0` for the bundled MTP head alone. Each mode uses the same PLE volume. `-Reproducible` selects deterministic execution with A16 expert inputs. The CLI and server accept `--loop-adapter FILE` and `--loop-passes 1|2|3`.
+
+`-ReasoningLoop conclude` (default) asks the model to finish its answer when its reasoning repeats. `stop` ends the response at detection and `off` disables detection. `-NoThinkingAnswerRoom` removes the automatic reservation of output tokens for the final answer. `-DefaultThinkingBudget N` sets an explicit positive thinking-token cap. The request's total output limit still applies. For three passes with the repetition guard and automatic reservation disabled, run:
+
+```powershell
+.\tools\run_qwen4_35b.ps1 -LoopPasses 3 -ReasoningLoop off -NoThinkingAnswerRoom
+```
 
 Three passes use the 40 stored blocks for 72 visits and keep 18 attention and 54 recurrent histories per sequence. Persistent prefix snapshots include the adapter identity and pass count. The native N1X ECO Mode comparison covers startup memory, checked request sizes, draft acceptance and wall time. [Measurements](gb10/20261205-changelog.md)
 
