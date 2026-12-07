@@ -10,6 +10,7 @@ For Windows on ARM64 with CUDA 13.5, see [N1X setup and serving](docs/serving.md
 - **OpenAI & Anthropic HTTP Server**: `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and `/v1/decide` with streaming, reasoning controls, tolerant tool-call recovery, and constrained decoding (JSON Schema, regex, GBNF, choice grammars).
 - **Multimodal Vision**: Built-in vision encoder support via `--vision`.
 - **Speculative Decoding**: Multi-Token Prediction (`--spec mtp`), DFlash2 companion drafting (`--spec dflash2 --draft-model`), and n-gram copy drafting.
+- **LoRA Adapters**: Runtime Hugging Face PEFT LoRA loading via `--lora <dir|adapter_model.safetensors>` with adjustable strength via `--lora-scale <float>` (supports `Qwen4ExpForCausalLM` `lm_head` adapters and Inkling 2).
 - **Hybrid Prefix Cache & Quantized KV**: Content-addressed 64-token KV + GDN/conv state snapshots across GPU, host RAM, and disk, with 7 KV cache formats (`bf16`, `fp8`, `int8`, `k8v4`, `nvfp4`, `k4v2`, `vq2`).
 
 ## Supported Models
@@ -65,6 +66,50 @@ SPEC_BACKEND=dflash2 ./tools/run_qwen4_35b.sh
 ```
 
 See [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md) and [HTTP Serving](docs/serving.md) for concurrency queueing (`--pending-timeout-ms`, `--max-pending-requests`), PLE cache sizing (`--ngram-cache-mib`), and `INFERNIX_DRAFT_EXPERT_PRUNE`.
+
+### LoRA Adapters (`Qwen4-35B-A3B` Multilingual Fix)
+
+Infernix supports loading a single Hugging Face PEFT LoRA adapter at startup via `--lora` and scaling its strength with `--lora-scale` (default `1.0`).
+
+For `Qwen4-35B-A3B`, the [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) adapter (`lm_head`, rank 29, 16 MiB VRAM) eliminates Simplified Chinese Hanzi leakage in non-Chinese languages (such as Thai, Korean, Japanese, and European languages) and works alongside DFlash2 speculative decoding without decode slowdown. Pass the `peft/` folder (containing `adapter_config.json` and `adapter_model.safetensors`, not the `.gguf` file):
+
+```bash
+./build-native/apps/infernix /path/to/Qwen4-35B-A3B-NVFP4-Infernix.infernix \
+  --spec dflash2 --draft-model /path/to/Qwen4-35B-A3B-DFlash2-Infernix.infernix \
+  --draft-tokens auto \
+  --lora /path/to/Qwen4-35B-A3B-Multilingual-LORA \
+  --lora-scale 0.8 \
+  --prompt "..."
+```
+
+> **Tip:** `--lora-scale 0.8` was measured as the lowest scale that eliminates Simplified Chinese Hanzi leakage on multilingual prompts while minimizing logit perturbation relative to the unadapted base model. Both `infernix` and `infernix-serve` accept `--lora` and `--lora-scale`.
+
+### RTX 5090 (`sm_120a`, x86-64)
+
+The same sources build and run on a single GeForce RTX 5090 (32 GB). Kernels and route tables are
+the GB10 ones: a cold-cache sweep found faster bit-exact 5090 routes for a few Qwen4 projections, but
+they lost 3.5% in end-to-end decode, so they are not used. CPU experts take the AVX2 / AVX-VNNI /
+AVX-512 VNNI routes on x86-64 hosts. Ubuntu 26.04 `x86_64`, CUDA 13.4:
+
+```bash
+sudo apt-get install -y libjpeg-turbo8-dev   # the repository pins the aarch64 libjpeg-turbo only
+cmake -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a
+ninja -C build-native -j "$(nproc)" infernix-serve
+```
+
+On a discrete GPU the Qwen4 routed experts are uploaded to VRAM when they all fit with 4 GiB to
+spare (`INFERNIX_EXPERTS_ON_GPU=0` keeps them in pinned host memory instead). The defaults of
+`run_qwen4_35b.sh` size the KV cache for GB10's 128 GB; on 32 GB use one 262K request:
+
+```bash
+KV_CAPACITY=262144 MAX_CONCURRENCY=1 ./tools/run_qwen4_35b.sh
+```
+
+Measured with `Qwen4-35B-A3B` `FastQ-RHT16` (converted with `--components text,vision,mtp
+--screen-heads --proposal` from `RadixArk/Qwen4-35B-A3B-NVFP4`), int8 KV, MTP + LM-head draft, `c1`:
+11.5 s startup, 20.3 GiB weights + 3.0 GiB KV in VRAM, n-gram table in RAM (19.1 GiB);
+greedy decode 425-602 tok/s on 600-700 token answers (prose / code / summary / French);
+138K-token prompt prefill 6.0 s cold, 0.1 s from the prefix cache.
 
 ## Performance Snapshot (`NVIDIA GB10`)
 
