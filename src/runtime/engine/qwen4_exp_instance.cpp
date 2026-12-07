@@ -166,18 +166,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // staged, and the kernels read records straight from their final home.
     const bool integrated = open_vram_budget_source(device.device)->query().integrated;
     bool device_experts   = integrated; // the default: on-device experts exactly where they pay
-    if (const char* env = std::getenv("INFERNIX_EXPERTS_ON_GPU")) {
-        if (std::atoi(env) == 0) { // explicit opt-out -> the legacy pinned-host path
+    const char* experts_env = std::getenv("INFERNIX_EXPERTS_ON_GPU");
+    if (experts_env != nullptr) {
+        if (std::atoi(experts_env) == 0) { // explicit opt-out -> the legacy pinned-host path
             device_experts = false;
             report(options, DiagnosticLevel::Info,
                    "INFERNIX_EXPERTS_ON_GPU=0: using the pinned-host expert path");
-        } else if (!integrated) { // forced on where it cannot apply
-            throw std::runtime_error("INFERNIX_EXPERTS_ON_GPU=1 needs an integrated (unified-memory) GPU");
+        } else { // explicit opt-in, honoured on a discrete GPU too (the load fails if VRAM is short)
+            device_experts = true;
         }
-    }
-    if (device_experts && options.enable_vision && options.vision_offload == VisionOffload::On) {
-        report(options, DiagnosticLevel::Info,
-               "experts-on-GPU keeps vision weights on device instead of offloading them");
     }
     const auto qwen4_load = [&](bool stream_experts) {
         auto load           = models::load_options(options, models::Architecture::Qwen4Exp);
@@ -190,6 +187,33 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         }
         return load;
     };
+    // A discrete GPU (RTX 5090, 32 GiB) with no explicit choice: when every routed expert fits in
+    // VRAM beside the dense weights with kDiscreteExpertReserve left for the KV cache, activations and
+    // CUDA graphs, upload them like GB10 does (Qwen4-35B-A3B: 4.2 + 16.9 GiB). Otherwise keep the
+    // pinned-host banks with their VRAM expert cache, which models larger than VRAM need.
+    if (!integrated && experts_env == nullptr) {
+        constexpr std::uint64_t kDiscreteExpertReserve = 4ULL << 30;
+        const auto probe              = models::qwen4_exp::plan_load(reader, qwen4_load(false));
+        const std::uint64_t lora_bytes =
+            probe.lora() != nullptr ? probe.lora()->device_bytes(options.lossless) : 0;
+        const std::uint64_t resident  = probe.device_bytes() + lora_bytes + probe.pinned_expert_bytes();
+        const std::uint64_t free_vram = open_vram_budget_source(device.device)->query().device_free;
+        const auto gib = [](std::uint64_t bytes) {
+            char text[32];
+            std::snprintf(text, sizeof(text), "%.1f GiB", static_cast<double>(bytes) / double(1ULL << 30));
+            return std::string(text);
+        };
+        if (resident + kDiscreteExpertReserve <= free_vram) {
+            device_experts = true;
+            report(options, DiagnosticLevel::Info,
+                   "experts-on-GPU: dense weights and every routed expert (" + gib(resident) + ") fit in " +
+                       gib(free_vram) + " of free VRAM (INFERNIX_EXPERTS_ON_GPU=0 keeps them in host memory)");
+        }
+    }
+    if (device_experts && options.enable_vision && options.vision_offload == VisionOffload::On) {
+        report(options, DiagnosticLevel::Info,
+               "experts-on-GPU keeps vision weights on device instead of offloading them");
+    }
     auto plan = models::qwen4_exp::plan_load(reader, qwen4_load(false));
     if (!options.loop_adapter.empty()) {
         const auto& t = plan.config().text;
@@ -258,6 +282,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // MTP's automatic length cuts by its drafts' cumulative acceptance (MtpCumulative) and DFlash2's
     // calibrated length needs no cut.
     program_options.draft_min_p = options.speculative.draft_min_p.value_or(0.0F);
+    program_options.lora_rank   = plan.lora() != nullptr ? plan.lora()->padded_rank : 0;
     if (!options.expert_state_path.empty()) {
         // The state belongs to the artifact: its experts and their records, not the build or KV format.
         std::error_code error;
@@ -357,7 +382,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // for the n-gram table (its auto rule) and the Host tier.
     const auto device_plan =
         models::qwen4_exp::Program::plan_device(program_options, plan.config(), plan.public_token_count());
-    const std::uint64_t dense = plan.device_bytes();
+    const std::uint64_t artifact_dense = plan.device_bytes();
+    const std::uint64_t lora_bytes     = plan.lora() != nullptr ? plan.lora()->device_bytes(options.lossless) : 0;
+    const std::uint64_t dense          = artifact_dense + lora_bytes;
     const std::uint64_t device_claim =
         integrated ? dense + device_plan.fixed_bytes() +
                          expert_offload::internal_reserve(device_plan.graph_bound,
@@ -636,15 +663,26 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     guard.begin();
     auto model = models::qwen4_exp::materialize_model(std::move(plan), device, &options.startup_observer);
     device.synchronize();
-    if (const std::uint64_t spilled = guard.end(dense); spilled != 0) {
+    if (const std::uint64_t spilled = guard.end(artifact_dense); spilled != 0) {
         throw std::runtime_error(std::to_string(mib(spilled)) +
                                  " MiB of the dense weights were placed in shared system memory by the driver's "
-                                 "sysmem fallback: free VRAM and start again (" + guard.readings(dense) + ")");
+                                 "sysmem fallback: free VRAM and start again (" + guard.readings(artifact_dense) + ")");
     }
     const std::uint64_t after_weights = vram->query().device_free;
 
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Qwen4ExpInstance>(std::move(model), options);
+    if (const auto* lora = instance->model->lora()) {
+        const std::uint64_t mib_bytes =
+            instance->parameters.output_head_lora
+                ? (instance->parameters.output_head_lora->factors.bytes + (1U << 20) - 1) >> 20
+                : 0;
+        char line[768];
+        std::snprintf(line, sizeof(line), "LoRA adapter %s: %s; %llu MiB of VRAM",
+                      lora->adapter->weights_path().parent_path().string().c_str(), lora->describe().c_str(),
+                      static_cast<unsigned long long>(mib_bytes));
+        report(options, DiagnosticLevel::Info, line);
+    }
     // The chat template's reasoning close marks the reasoning -> answer/tool-call boundary: the Program keeps
     // the approximate screened head off the first token after it.
     program_options.reasoning_close_token = instance->frontend.output_markers().reasoning_close;
@@ -835,6 +873,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     summary.fast_path_configuration = models::qwen4_exp::describe(fast.configuration);
     for (const FastPath path : fast.paths) { summary.fast_paths.emplace_back(fast_path_name(path)); }
     summary.fast_paths_disabled = !options.fast_paths;
+    if (const auto* lora = instance->model->lora()) {
+        summary.lora_adapter = lora->adapter->weights_path().parent_path().string() + ": " + lora->describe();
+    }
     // Tail skip makes the output depend on which experts the cache holds; the 8-bit routes' arithmetic
     // depends on the call's width.
     summary.request_invariant =

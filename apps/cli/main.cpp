@@ -377,6 +377,7 @@ int main(int argc, char** argv) {
         engine_options.loop_adapter             = cli.loop_adapter;
         engine_options.loop_passes              = cli.loop_passes;
         engine_options.lora_path                = cli.lora_path;
+        engine_options.lora_scale               = cli.lora_scale;
         engine_options.ablate_sidecar_path      = cli.ablate_sidecar_path;
         engine_options.chat_template_path       = cli.chat_template_path;
         engine_options.ngram_volume_path        = cli.ngram_volume_path;

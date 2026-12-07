@@ -40,6 +40,7 @@ struct LoadOptions {
     std::filesystem::path loop_adapter;
     std::optional<std::uint32_t> loop_passes;
     std::filesystem::path lora;
+    float lora_scale = 1.0F;
     std::filesystem::path ablate;
     // Qwen4Exp: the artifact's 2-bit screens (--screen-heads), each bound when present for its consumer (an
     // artifact without them loads as before): the MTP drafter's proposal head (Generation with --spec mtp
@@ -149,6 +150,7 @@ struct LoadOptions {
             .loop_adapter             = options.loop_adapter,
             .loop_passes              = options.loop_passes,
             .lora                     = options.lora_path,
+            .lora_scale               = options.lora_scale,
             .ablate                   = options.ablate_sidecar_path,
             // The screens are Qwen4Exp's (a Qwen3.5 Program compares these options with its loaded ones).
             .proposal_head_screen     = architecture == Architecture::Qwen4Exp &&

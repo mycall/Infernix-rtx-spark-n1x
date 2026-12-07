@@ -38,6 +38,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--loop-adapter"},
     ServeOptionArity{"--loop-passes"},
     ServeOptionArity{"--lora"},
+    ServeOptionArity{"--lora-scale"},
     ServeOptionArity{"--ablate"},
     ServeOptionArity{"--ngram-volume"},
     ServeOptionArity{"--ngram-residency"},
@@ -740,6 +741,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.loop_passes = parse_nonnegative_int(require_value("--loop-passes"), "loop-passes");
         } else if (arg == "--lora") {
             options.lora_path = require_value("--lora");
+        } else if (arg == "--lora-scale") {
+            options.lora_scale = parse_float_in(require_value("--lora-scale"), "lora-scale",
+                                                -std::numeric_limits<float>::max(), std::numeric_limits<float>::max());
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = require_value("--ablate");
         } else if (arg == "--ngram-volume") {
@@ -1264,6 +1268,7 @@ infernix::EngineOptions to_engine_options(const ServeOptions& options) {
     engine_options.lora_path                    = options.lora_path;
     engine_options.loop_adapter                 = options.loop_adapter;
     engine_options.loop_passes                  = options.loop_passes;
+    engine_options.lora_scale                   = options.lora_scale;
     engine_options.ablate_sidecar_path          = options.ablate_sidecar_path;
     engine_options.chat_template_path           = options.chat_template_path;
     engine_options.ngram_volume_path            = options.ngram_volume_path;

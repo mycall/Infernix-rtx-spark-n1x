@@ -1,4 +1,5 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "runtime/contract/execution.h"
 
 #include <nlohmann/json.hpp>
 
@@ -1046,6 +1047,7 @@ constexpr std::string_view kParameterOpen = "<parameter=";
 constexpr std::string_view kValueEnd      = "\n</parameter>";
 constexpr std::string_view kJsonValueEnd  = "</parameter>\n";
 constexpr std::string_view kCallClose     = "</function>\n</tool_call>";
+constexpr std::string_view kQuotedClose   = "\n</parameter>\n</function>\n</tool_call>";
 
 // A JSON string's characters without its quotes. Valid UTF-8 escapes character by character, so
 // the pieces of a value concatenate to the encoding of the whole.
@@ -1070,20 +1072,35 @@ public:
 
     explicit ConstrainedToolStream(const Contract& contract) : contract_(contract) {}
 
-    // The next region bytes; the region starts at its first `<tool_call>` token.
-    void feed(std::string_view bytes) {
-        for (const char byte : bytes) {
+    // The next region piece; the region starts at its first `<tool_call>` token.
+    void feed(GeneratedText content) {
+        const std::string_view bytes = content.text;
+        auto token                   = content.tool_call_tokens.begin();
+        for (std::size_t index = 0; index < bytes.size(); ++index) {
             if (invalid_) { return; }
-            step(byte);
+            while (token != content.tool_call_tokens.end() && *token < index) { ++token; }
+            const bool is_tool_call = token != content.tool_call_tokens.end() && *token == index;
+            step(bytes[index], is_tool_call);
         }
         flush_string();
     }
 
+    // Closes a tentative call close at the end of generation when all required parameters were
+    // emitted (and no parallel separator/opener prefix remains unfinished unless interrupted).
+    void finalize(bool interrupted) {
+        if (!invalid_ && can_complete_tentative_close(interrupted)) {
+            end_raw_value();
+            complete_call();
+        }
+    }
+
     [[nodiscard]] Status status() const noexcept {
         if (invalid_) { return Status::Invalid; }
-        return phase_ == Phase::Opener && matched_ == 0 && !sep_seen_ && !calls_.empty()
-                   ? Status::Complete
-                   : Status::Incomplete;
+        if ((phase_ == Phase::Opener && matched_ == 0 && !sep_seen_ && !calls_.empty()) ||
+            can_complete_tentative_close(false)) {
+            return Status::Complete;
+        }
+        return Status::Incomplete;
     }
 
     [[nodiscard]] std::vector<GeneratedToolCall>& calls() noexcept { return calls_; }
@@ -1101,9 +1118,27 @@ private:
         ParameterName,
         ValueStart,     // the `\n` after the name's `>`
         Value,
-        ValueClose,     // what follows the value's terminator
+        RawValueAfterClose,  // `\n` + `<p` (next parameter) or `</` (tentative call close)
+        TentativeCallClose,  // `</function>\n</tool_call>` after a raw value's `\n</parameter>`
+        AfterTentativeClose, // call end or quoted_close continuation inside the raw value
+        ValueClose,          // what follows a strict JSON value's terminator
     };
     enum class ValueMode : std::uint8_t { String, Json, Buffered };
+
+    [[nodiscard]] bool all_required_present() const noexcept {
+        if (tool_ == nullptr || !tool_->strict) { return true; }
+        for (const auto& param : tool_->parameters) {
+            if (param.required && std::find(names_.begin(), names_.end(), param.name) == names_.end()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool can_complete_tentative_close(bool interrupted) const noexcept {
+        return phase_ == Phase::AfterTentativeClose && all_required_present() &&
+               (interrupted || (!sep_seen_ && opener_matched_ == 0));
+    }
 
     // Matches the next byte of `text`; true once all of it has matched.
     bool match(std::string_view text, char byte) {
@@ -1116,7 +1151,19 @@ private:
         return true;
     }
 
-    void step(char byte) {
+    void resume_quoted_close(char byte) {
+        const bool had_sep            = sep_seen_;
+        const std::size_t held_opener = opener_matched_;
+        sep_seen_                     = false;
+        opener_matched_               = 0;
+        phase_                        = Phase::Value;
+        value_.append(kQuotedClose);
+        if (had_sep) { value_byte('\n'); }
+        for (std::size_t index = 0; index < held_opener; ++index) { value_byte(kToolCallOpen[index]); }
+        value_byte(byte);
+    }
+
+    void step(char byte, bool is_tool_call) {
         switch (phase_) {
         case Phase::Opener:
             if (!calls_.empty() && !contract_.parallel) {
@@ -1188,10 +1235,66 @@ private:
             }
             return;
         case Phase::Value: value_byte(byte); return;
-        case Phase::ValueClose:
-            if (match(mode_ == ValueMode::Json ? kJsonValueEnd : std::string_view("\n"), byte)) {
-                phase_ = Phase::Parameters;
+        case Phase::RawValueAfterClose:
+            if (matched_ == 0) {
+                if (byte != '\n') {
+                    invalid_ = true;
+                    return;
+                }
+                matched_ = 1;
+            } else if (matched_ == 1) {
+                if (byte != '<') {
+                    invalid_ = true;
+                    return;
+                }
+                matched_ = 2;
+            } else if (byte == kParameterOpen[1]) {
+                end_raw_value();
+                phase_   = Phase::ParameterOpen;
+                matched_ = 2;
+            } else if (byte == kCallClose[1]) {
+                phase_   = Phase::TentativeCallClose;
+                matched_ = 2;
+            } else {
+                invalid_ = true;
             }
+            return;
+        case Phase::TentativeCallClose:
+            if (match(kCallClose, byte)) {
+                phase_          = Phase::AfterTentativeClose;
+                matched_        = 0;
+                sep_seen_       = false;
+                opener_matched_ = 0;
+            }
+            return;
+        case Phase::AfterTentativeClose:
+            if (is_tool_call) {
+                if (contract_.parallel && opener_matched_ == 0 && all_required_present()) {
+                    const bool had_sep = sep_seen_;
+                    end_raw_value();
+                    complete_call();
+                    sep_seen_ = had_sep;
+                    step(byte, true);
+                } else {
+                    invalid_ = true;
+                }
+                return;
+            }
+            if (!sep_seen_ && opener_matched_ == 0 && byte == '\n') {
+                sep_seen_ = true;
+                return;
+            }
+            if (opener_matched_ < kToolCallOpen.size() && byte == kToolCallOpen[opener_matched_]) {
+                if (++opener_matched_ == kToolCallOpen.size()) {
+                    invalid_ = true;
+                    return;
+                }
+                return;
+            }
+            resume_quoted_close(byte);
+            return;
+        case Phase::ValueClose:
+            if (match(kJsonValueEnd, byte)) { phase_ = Phase::Parameters; }
             return;
         }
     }
@@ -1313,11 +1416,13 @@ private:
             emit(std::string_view(&byte, 1));
             return;
         }
-        // A raw value ends at its first `\n</parameter>`; `\n` occurs in it only at its start.
+        // A raw value pauses at `\n</parameter>`; `\n` occurs in it only at its start. Whether it
+        // closed or quoted closing tool tags is resolved once the following tag/token is seen.
         if (byte == kValueEnd[held_]) {
             if (++held_ == kValueEnd.size()) {
-                held_ = 0;
-                end_raw_value();
+                held_    = 0;
+                matched_ = 0;
+                phase_   = Phase::RawValueAfterClose;
             }
             return;
         }
@@ -1331,6 +1436,7 @@ private:
     }
 
     void end_raw_value() {
+        phase_ = Phase::Value;
         if (mode_ == ValueMode::String) {
             flush_string(true);
             emit("\"");
@@ -1344,7 +1450,6 @@ private:
             }
         }
         value_.clear();
-        phase_ = Phase::ValueClose;
     }
 
     // Publishes a string value's bytes read so far, short of a possible terminator.
@@ -1399,7 +1504,8 @@ private:
     ValueMode mode_          = ValueMode::String;
     // A JSON or buffered value; a string value's bytes not yet published.
     std::string value_;
-    std::size_t held_ = 0; // a raw value's bytes matching its terminator so far
+    std::size_t held_           = 0; // a raw value's bytes matching its terminator so far
+    std::size_t opener_matched_ = 0; // `<tool_call>` bytes held after a tentative call close
     bool quoted_      = false;
     bool escaped_     = false;
     int depth_        = 0;
@@ -1407,6 +1513,38 @@ private:
     std::vector<ToolCallDelta> deltas_;
     ToolCallParseDiagnostics diagnostics_;
 };
+
+namespace {
+
+std::string_view strip_leading_space(std::string_view raw) noexcept {
+    const std::size_t first = raw.find_first_not_of(" \t\r\f\v");
+    return first == std::string_view::npos ? std::string_view{} : raw.substr(first);
+}
+
+// A CommonMark fence opener run (` or ~ of length >= 3 not closed by a matching run on the same
+// line, which would instead be inline code).
+std::pair<char, std::uint32_t> fence_opener_run(std::string_view raw) {
+    const std::string_view line = strip_leading_space(raw);
+    if (line.empty() || (line[0] != '`' && line[0] != '~')) { return {'\0', 0}; }
+    const char lead = line[0];
+    std::size_t run = 0;
+    while (run < line.size() && line[run] == lead) { ++run; }
+    if (run < 3 || line.substr(run).find(std::string(run, lead)) != std::string_view::npos) {
+        return {'\0', 0};
+    }
+    return {lead, static_cast<std::uint32_t>(run)};
+}
+
+// A CommonMark fence closer: at least max(3, min_run) of `fence` followed only by whitespace.
+bool closes_fence(std::string_view raw, char fence, std::uint32_t min_run) noexcept {
+    const std::string_view line = strip_leading_space(raw);
+    std::size_t run             = 0;
+    while (run < line.size() && line[run] == fence) { ++run; }
+    if (run < std::max<std::uint32_t>(3, min_run)) { return false; }
+    return line.substr(run).find_first_not_of(" \t\r\f\v") == std::string_view::npos;
+}
+
+} // namespace
 
 void MarkdownCodeTracker::feed(std::string_view text) {
     for (const char byte : text) {
@@ -1419,18 +1557,15 @@ void MarkdownCodeTracker::feed(std::string_view text) {
 }
 
 void MarkdownCodeTracker::end_line() {
-    std::string_view line(line_);
-    const std::size_t first = line.find_first_not_of(" \t\r\f\v");
-    line = first == std::string_view::npos ? std::string_view{} : line.substr(first);
-    const auto run_of_three = [](std::string_view text, char fence) {
-        return text.size() >= 3 && text[0] == fence && text[1] == fence && text[2] == fence;
-    };
+    const std::string_view line = strip_leading_space(line_);
     if (fence_ != '\0') {
-        if (run_of_three(line, fence_)) { fence_ = '\0'; }
-    } else if (!line.empty() && (line[0] == '`' || line[0] == '~') && run_of_three(line, line[0]) &&
-               line.substr(3).find(std::string(3, line[0])) == std::string_view::npos) {
-        // A ``` or ~~~ opener whose run is not closed on the same line (that is inline code).
-        fence_ = line[0];
+        if (closes_fence(line_, fence_, fence_run_)) {
+            fence_     = '\0';
+            fence_run_ = 0;
+        }
+    } else if (const auto [lead, run] = fence_opener_run(line_); lead != '\0') {
+        fence_     = lead;
+        fence_run_ = run;
     } else if (line.empty()) {
         ticks_ = 0; // a blank line ends the paragraph and any inline code left open in it
     } else {
@@ -1440,8 +1575,23 @@ void MarkdownCodeTracker::end_line() {
 }
 
 bool MarkdownCodeTracker::in_code() const noexcept {
-    return fence_ != '\0' ||
+    return fence_ != '\0' || fence_opener_run(line_).first != '\0' ||
            (ticks_ + static_cast<std::uint32_t>(std::count(line_.begin(), line_.end(), '`'))) % 2 == 1;
+}
+
+bool MarkdownCodeTracker::after_fence_run() const noexcept {
+    if (line_.empty()) { return false; }
+    const char lead = line_[0];
+    if (lead != '`' && lead != '~') { return false; } // an indented run stays code
+    std::size_t run = 0;
+    while (run < line_.size() && line_[run] == lead) { ++run; }
+    if (run < 3 || run != line_.size()) { return false; } // nothing may follow the run
+    if (fence_ == '\0') { return true; }                  // the run would open a fence
+    return lead == fence_ && run >= fence_run_;           // or it closes the open fence
+}
+
+bool MarkdownCodeTracker::quotes_token() const noexcept {
+    return !after_fence_run() && in_code();
 }
 
 ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
@@ -1456,7 +1606,9 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
         if (contract.constrained) { return false; }
         code.feed(source.substr(tracked, at - tracked));
         tracked = at;
-        return code.in_code();
+        const bool token = std::binary_search(output.tool_call_tokens.begin(),
+                                              output.tool_call_tokens.end(), at);
+        return token ? code.quotes_token() : code.in_code();
     };
     const bool spelled = tolerant && !contract.constrained;
     std::size_t candidate = next_call_marker(output, contract, 0, spelled);
@@ -1565,7 +1717,7 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
     fed_content_ = true;
     if (saw_tool_marker_) {
         append_region(content, 0);
-        if (stream_) { stream_->feed(text); }
+        if (stream_) { stream_->feed(content); }
         return {};
     }
 
@@ -1598,10 +1750,11 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
         pending_tag_.clear();
     };
     // A quoted marker inside Markdown code of free output is text.
-    const auto quoted = [&] {
+    const auto quoted = [&](bool token) {
+        if (!bare_markers) { return false; }
         MarkdownCodeTracker before_marker = code_;
         before_marker.feed(trailing_whitespace_);
-        return bare_markers && before_marker.in_code();
+        return token ? before_marker.quotes_token() : before_marker.in_code();
     };
     const auto open_region = [&] {
         region_code_ = code_;
@@ -1617,13 +1770,17 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
         if (token != content.tool_call_tokens.end() && *token == index) {
             // The model's `<tool_call>` token: a bare-marker prefix held before it was text.
             if (!pending_tag_.empty()) { publish_held(); }
-            if (!quoted()) {
+            if (!quoted(true)) {
                 open_region();
                 append_region(content, index);
                 // A constrained region opens only at the token its grammar emits.
                 if (contract_->constrained) {
+                    const std::size_t start = region_tool_calls_.front();
+                    std::vector<std::size_t> relative;
+                    relative.reserve(region_tool_calls_.size());
+                    for (const std::size_t at : region_tool_calls_) { relative.push_back(at - start); }
                     stream_ = std::make_unique<ConstrainedToolStream>(*contract_);
-                    stream_->feed(std::string_view(tool_region_).substr(region_tool_calls_.front()));
+                    stream_->feed({std::string_view(tool_region_).substr(start), relative});
                 }
                 break;
             }
@@ -1640,7 +1797,7 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
                     publish_held();
                     continue;
                 }
-                if (quoted() || published_tail_ == kToolCallOpen) {
+                if (quoted(false) || published_tail_ == kToolCallOpen) {
                     publish_held();
                     continue;
                 }
@@ -1680,7 +1837,7 @@ void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
     if (stream_) {
         // The call the prefix began streams with the generation's first output, prefix included,
         // so its deltas still concatenate to its arguments.
-        if (!stream_->calls().empty() || stream_->status() == ConstrainedToolStream::Status::Invalid)
+        if (!stream_->calls().empty() || stream_->status() != ConstrainedToolStream::Status::Incomplete)
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                "tool continuation must contain no completed or malformed calls");
     } else if (saw_tool_marker_) {
@@ -1716,13 +1873,14 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
     }
 
     if (stream_) {
-        const auto status      = stream_->status();
         const bool interrupted = reason == FinishReason::OutputLimit ||
                                  reason == FinishReason::ContextCapacity ||
                                  reason == FinishReason::Cancelled;
+        stream_->finalize(interrupted);
+        const auto status = stream_->status();
         if (status == ConstrainedToolStream::Status::Invalid ||
             (!interrupted && status != ConstrainedToolStream::Status::Complete))
-            throw std::logic_error("committed tool grammar and parameter decoder disagree");
+            throw runtime::RequestOutputError("committed tool grammar and parameter decoder disagree");
         Terminal result;
         result.diagnostics             = stream_->diagnostics();
         result.diagnostics.marker_seen = true;
@@ -1730,7 +1888,7 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
         return result;
     }
     if (contract_->constrained && contract_->required && reason == FinishReason::StopToken)
-        throw std::logic_error("required tool grammar ended without a call");
+        throw runtime::RequestOutputError("required tool grammar ended without a call");
     if (contract_->constrained && contract_->required) return {};
 
     ParsedToolCallOutput parsed =

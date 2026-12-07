@@ -14,16 +14,20 @@
 
 #include <cstdint>
 
-#ifdef _MSC_VER
-#include <arm64_neon.h>
-#include <intrin.h>
-#define INFERNIX_TARGET(x)
+#if defined(_MSC_VER)
+#    define INFERNIX_TARGET(x)
 #else
-#include <arm_neon.h>
-#define INFERNIX_TARGET(x) __attribute__((target(x)))
+#    define INFERNIX_TARGET(x) __attribute__((target(x)))
 #endif
 
-#define INFERNIX_CPU_NEON 1
+#if defined(_M_ARM64) && defined(_MSC_VER)
+#    include <arm64_neon.h>
+#    include <intrin.h>
+#    define INFERNIX_CPU_NEON 1
+#elif defined(__aarch64__)
+#    include <arm_neon.h>
+#    define INFERNIX_CPU_NEON 1
+#endif
 
 // FEAT_I8MM lives in arch=armv8.6-a: no earlier -a level and no bare "+i8mm" or "+dotprod" enables
 // the usdot intrinsic. The target has to be on the helper AND on every kernel that calls it, because
