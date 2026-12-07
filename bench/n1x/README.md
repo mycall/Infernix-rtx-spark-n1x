@@ -138,3 +138,15 @@ graphs passed the previously failing seeded sampling check but missed one four-c
 inventory reply. Eager execution passed every inventory turn. See the
 [N1X comparison](../../docs/gb10/20261124-changelog.md#cuda-graph-replay).
 The endpoint becomes available after the model loads and warmup completes.
+
+## Qwen4 loop and LoRA matrix on native Windows
+
+Use the rebuilt native server with both loop and LoRA support and the Python environment for the [LiveCodeBench study](qwen4_loop_livecodebench.py). Point `-CodingFixtures` at its prepared folder containing `plan.json` and the frozen `task-*.json` files. Point `-LoraDirectory` at the PEFT directory with `adapter_config.json` and `adapter_model.safetensors`.
+
+```powershell
+.\bench\n1x\Test-Qwen4LoopLora.ps1 -CodingFixtures <prepared-study> -LoraDirectory <peft-folder> -Python <python-exe>
+```
+
+The runner launches stock, three-pass loop, LoRA at scale 0.8, and loop plus LoRA one at a time. Each arm warms up before scoring the same four Han-gate prompts and two LiveCodeBench tasks. The default task indices are 21 (stock pass, loop fail in the earlier study) and 28 (loop pass, stock fail). The four Han IDs are initial screening fixtures. Use `-HanIds` for known leakage cases, `-PlanOnly` to verify and save the fixtures without inference, and `-Repeats 2` to repeat with the profile order reversed.
+
+The output contains a frozen request plan, launch arguments, raw replies, server logs, per-request metrics, and `summary.csv` with the coding verdicts. The existing LiveCodeBench judge executes generated Python. Use its assessment environment for the run.
