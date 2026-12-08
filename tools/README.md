@@ -14,7 +14,7 @@ Python tools are independent of CMake; there is no `INFERNIX_BUILD_TOOLS` option
 | Task | Location |
 |---|---|
 | Convert weights with an official or custom recipe | [`convert/`](convert/); [user guide](../docs/weight-conversion.md) |
-| Serve a FastQ model on native Windows ARM64 | [Qwen4-35B-A3B](run_qwen4_35b.ps1) or [Qwen3.8 Flash-Next](run_qwen38_fn.ps1) |
+| Serve on native Windows ARM64 | [Qwen4-35B-A3B FastQ-RHT16](run_qwen4_35b.ps1) or [Qwen3.8 Flash-Next NVIDIA FP4 Local FastQ-RHT16](run_qwen38_fn.ps1) |
 | Inspect artifact metadata and objects | [`artifact/inspect.py`](artifact/inspect.py) |
 | One-time upgrade of official v2 artifacts | [`upgrade_ninfer_v2_to_v3.py`](upgrade_ninfer_v2_to_v3.py), with positional `INPUT OUTPUT` paths |
 | Run benchmark matrices | [`bench/`](bench/README.md) |

@@ -59,7 +59,23 @@ Run one launcher at a time from the repository root in PowerShell 7.
 | Model | Launcher | Default drafter |
 | --- | --- | --- |
 | Qwen4-35B-A3B FastQ-RHT16 | [run_qwen4_35b.ps1](../tools/run_qwen4_35b.ps1) | DFlash2 companion |
-| Qwen3.8 Flash-Next FastQ-RHT16 | [run_qwen38_fn.ps1](../tools/run_qwen38_fn.ps1) | Built-in MTP |
+| Qwen3.8 Flash-Next NVIDIA FP4 Local FastQ-RHT16 | [run_qwen38_fn.ps1](../tools/run_qwen38_fn.ps1) | DFlash2 companion |
+
+The Flash-Next launcher checks for the FastQ-RHT16 `.infernix`, its two
+`.infernix.part-*` shards, and the FP4 Local `.ngram` volume in
+`$HOME/models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16`.
+If any files are missing, it uses the Hugging Face CLI (`hf` on PATH) to download
+them before starting the server. A full download is about 104 GB.
+Use `-ModelDirectory` for a different download folder or `-NgramPath` for a
+compatible volume already stored elsewhere. The launcher enables vision and A4
+expert activations and uses K8V4 KV with four concurrent lanes. [FastQ model files](https://huggingface.co/eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ)
+
+For its default DFlash2 backend, the launcher looks for
+`Qwen3.8-Flash-Next-DFlash2-Infernix.infernix` alongside the model or in
+`$HOME/models/Qwen3.8-Flash-Next-DFlash2-Infernix`, then downloads it alongside
+the model if needed. Use `-DraftPath` for a converted companion elsewhere or
+`-Backend mtp` to use the built-in drafter.
+[DFlash2 companion](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix)
 
 For the trained Qwen4-35B-A3B step-40 adapter, convert the pinned checkpoint to a v3 companion once. The converter reads the local target's geometry and writes the FP32 entry and four mixers. In the converter's Python 3.11 environment, run these commands from the repository root.
 
@@ -88,7 +104,7 @@ Invoke-RestMethod http://127.0.0.1:18002/health
 Invoke-RestMethod http://127.0.0.1:18002/v1/models
 ```
 
-The default API model ID is `infernix-fastq`. Both launchers accept `-Port`, `-ModelId`, and `-ModelDirectory`. For Qwen4, use `-Backend mtp` to select the built-in drafter or `-DraftPath` to point to a different DFlash2 companion. See [Qwen4 session results](../README.md#qwen4-35b-a3b-performance-on-rtx-spark-n1x).
+The default API model ID is `infernix-fastq`. Both native commands accept `-Port`, `-ModelId`, and `-ModelDirectory`. For Qwen4, use `-Backend mtp` to select the built-in drafter or `-DraftPath` to point to a different DFlash2 companion. See [Qwen4 session results](../README.md#qwen4-35b-a3b-performance-on-rtx-spark-n1x).
 
 ### OpenCode lookup worker on N1X
 

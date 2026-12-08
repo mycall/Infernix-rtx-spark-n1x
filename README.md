@@ -52,7 +52,7 @@ From PowerShell 7 with the arm64-windows dependency directory and CUDA bin direc
 .\tools\run_qwen38_fn.ps1
 ```
 
-Run one launcher at a time. Both default to `http://127.0.0.1:18002/v1` and advertise `infernix-fastq`. The Qwen4 launcher defaults to the DFlash2 companion and xhigh reasoning. The Qwen3.8 Flash-Next launcher defaults to built-in MTP and medium reasoning. Both use model directories under `~\models` and allow up to 262,144 tokens per request. Use `-ModelDirectory`, `-Port` or `-ModelId` to override the defaults. See [native serving](docs/serving.md#native-windows-arm64-serving-on-n1x) for setup and health checks.
+Run one launcher at a time. Both default to DFlash2, listen at `http://127.0.0.1:18002/v1`, and advertise `infernix-fastq`. The Qwen4 launcher defaults to xhigh reasoning. The Flash-Next launcher defaults to NVIDIA FP4 Local FastQ-RHT16 with medium reasoning. Both use model directories under `~\models` and allow up to 262,144 tokens per request. See [native N1X serving](docs/serving.md#native-windows-arm64-serving-on-n1x) for files and overrides.
 
 ## Qwen4-35B-A3B performance on RTX Spark N1X
 
