@@ -37,6 +37,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--model-id"},
     ServeOptionArity{"--loop-adapter"},
     ServeOptionArity{"--loop-passes"},
+    ServeOptionArity{"--loop-cd", false},
     ServeOptionArity{"--lora"},
     ServeOptionArity{"--lora-scale"},
     ServeOptionArity{"--ablate"},
@@ -566,6 +567,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                     where qualified, else the fastest fixed\n"
            "                                     length)\n"
            "  --loop-adapter FILE       Qwen4-35B-A3B recurrent adapter companion\n"
+           "  --loop-cd                 v2.2 three-pass LoopCD, first exit, omega 0.15 (high/xhigh only)\n"
            "  --loop-passes N           core passes, 1 to 3 (adapter default 3)\n"
            "  --draft-model FILE         Qwen3.8-Flash-Next dflash2 (or auto): the DFlash2\n"
            "                             drafter's companion artifact (Qwen3.5/3.6 artifacts\n"
@@ -767,6 +769,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             }
         } else if (arg == "--loop-adapter") {
             options.loop_adapter = require_value("--loop-adapter");
+        } else if (arg == "--loop-cd") {
+            options.loop_cd = true;
         } else if (arg == "--loop-passes") {
             options.loop_passes = parse_nonnegative_int(require_value("--loop-passes"), "loop-passes");
         } else if (arg == "--lora") {
@@ -1348,6 +1352,7 @@ infernix::EngineOptions to_engine_options(const ServeOptions& options) {
     engine_options.artifact_path                = options.artifact_path;
     engine_options.lora_path                    = options.lora_path;
     engine_options.loop_adapter                 = options.loop_adapter;
+    engine_options.loop_cd = options.loop_cd;
     engine_options.loop_passes                  = options.loop_passes;
     engine_options.lora_scale                   = options.lora_scale;
     engine_options.ablate_sidecar_path          = options.ablate_sidecar_path;

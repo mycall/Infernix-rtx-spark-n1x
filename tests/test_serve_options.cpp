@@ -60,6 +60,10 @@ int main() {
     } catch (const std::invalid_argument&) {
         failures += check(false, "DRY whole-history sentinel rejected");
     }
+    failures += check(!parse({"infernix-serve", "model.ninfer"}).loop_cd, "LoopCD must be opt-in");
+    const auto cd = parse({"infernix-serve", "model.ninfer", "--loop-cd", "--loop-adapter", "v22.infernix",
+                           "--loop-passes", "3"});
+    failures += check(cd.loop_cd && cd.loop_passes == 3, "LoopCD must preserve the pass count");
     failures += check(parse({"infernix-serve", "model.ninfer"}).rope_yarn_factor == 1.0F,
                       "serving YaRN must default off");
     for (const auto* host : {"127.0.0.1", "127.1.2.3", "localhost", "::1", "[::1]"}) {

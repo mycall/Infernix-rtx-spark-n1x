@@ -96,7 +96,7 @@ struct Case {
         workspace(ops::loop_stack_workspace_bytes(width, rank, columns)) {}
 
     int run(bool entry, const std::vector<float>& base, std::vector<float>& next,
-            unsigned seed, bool shut = false) {
+            unsigned seed, bool shut = false, bool preserve_gain = false) {
         const int k = entry ? 2 * width : width;
         Parameter state_gain(width, 1, seed, .71F, 1.25F), base_gain(width, 1, seed + 1, .59F, 1.18F);
         const float scale = 1.F / std::sqrt(float(k));
@@ -107,7 +107,7 @@ struct Case {
         DeviceBuffer entry_out(entry ? base_device.bytes : 0);
         Tensor x(base_device.p, DType::BF16, {width, columns});
         Tensor out(entry ? entry_out.p : x.data, DType::BF16, {width, columns});
-        const ops::LoopEntry e{state_gain.tensor, base_gain.tensor, down.tensor, up.tensor, first.row(), second.row()};
+        const ops::LoopEntry e{state_gain.tensor, base_gain.tensor, down.tensor, up.tensor, first.row(), second.row(), preserve_gain};
         const ops::LoopMixer m{state_gain.tensor, down.tensor, up.tensor, first.row(), second.row()};
         if (entry) { ops::loop_stack_entry(x, previous_tensor, 4, e, out, workspace, nullptr); }
         else { ops::loop_stack_mix(x, previous_tensor, 4, m, workspace, nullptr); }
@@ -126,7 +126,7 @@ struct Case {
             const auto delta = matvec(up, matvec(down, inputs));
             for (int s = 0; s < 4; ++s) {
                 const double scale_b = rms(b.subspan(s * hidden, hidden));
-                const double scale_ns = scale_b / rms(std::span(ns).subspan(s * hidden, hidden));
+                const double scale_ns = preserve_gain ? scale_b : scale_b / rms(std::span(ns).subspan(s * hidden, hidden));
                 const double scale_delta = scale_b / rms(std::span(delta).subspan(s * hidden, hidden));
                 for (int i = s * hidden; i < (s + 1) * hidden; ++i) {
                     const double direction = entry ? ns[i] * scale_ns - b[i] : b[i];
@@ -161,6 +161,52 @@ struct Case {
     }
 };
 
+int check_loop_cd() {
+    constexpr int width = 8192, columns = 4;
+    auto x = random_values(width * columns, 117, -1.F, 1.F);
+    auto first = random_values(width * columns, 118, -1.F, 1.F);
+    for (int i = 0; i < width; ++i) {
+        if (i < width / 4) { first[i] *= 10.F; } // distinguish global and per-stream RMS
+        x[width + i] = 0;
+        first[2 * width + i] = x[2 * width + i];
+        x[3 * width + i] *= .001F;
+    }
+    round_to_bf16(x);
+    round_to_bf16(first);
+    auto xd = to_device_bf16(x);
+    auto fd = to_device_bf16(first);
+    Tensor last(xd.p, DType::BF16, {width, columns});
+    Tensor ref(fd.p, DType::BF16, {width, columns});
+    ops::loop_cd_hidden(last, ref, nullptr);
+    std::vector<double> expected(x.size());
+    for (int t = 0; t < columns; ++t) {
+        const auto a = std::span<const float>(x).subspan(t * width, width);
+        auto y = std::span(expected).subspan(t * width, width);
+        for (int i = 0; i < width; ++i) { y[i] = a[i] + .15 * (double(a[i]) - first[t * width + i]); }
+        const double scale = rms(a) / rms<double>(y);
+        for (auto& v : y) { v *= scale; }
+    }
+    const auto all = from_device_bf16(xd.p, x.size());
+    DeviceBuffer mask(columns);
+    for (const int sequence_width : {1, 2}) {
+        for (int active = 0; active < 2; ++active) {
+            std::uint8_t flags[columns]{};
+            for (int b = 0; b < columns / sequence_width; ++b) { flags[b] = (b % 2 == active); }
+            mask.copy_from_host(flags, sizeof(flags));
+            auto mixed = to_device_bf16(x);
+            Tensor batch(mixed.p, DType::BF16, {width, columns});
+            ops::loop_cd_hidden(batch, ref, nullptr, static_cast<const std::uint8_t*>(mask.p), sequence_width);
+            const auto observed = from_device_bf16(mixed.p, x.size());
+            for (int i = 0; i < width * columns; ++i) {
+                if (observed[i] != (flags[i / width / sequence_width] ? all[i] : x[i])) {
+                    throw std::runtime_error("LoopCD crossed a sequence boundary");
+                }
+            }
+        }
+    }
+    return verify_pointwise("LoopCD first exit", all, expected, PointwiseCriterion{1e-6, .00395});
+}
+
 int run_case(int hidden, int rank, int columns, bool stress) {
     Case fixture(hidden, rank, columns);
     auto x = Case::stack(hidden, columns, 91);
@@ -170,6 +216,7 @@ int run_case(int hidden, int rank, int columns, bool stress) {
         x.swap(next);
         failures += fixture.run(false, x, next, 200 + 20 * i);
     }
+    failures += fixture.run(true, x, next, 700, false, true);
     if (stress) {
         failures += fixture.run(true, x, next, 710, true);
         failures += fixture.run(false, x, next, 720, true);
@@ -181,7 +228,8 @@ int run_case(int hidden, int rank, int columns, bool stress) {
 
 INFERNIX_OP_TEST(loop_stack) {
     if (cuda_unavailable()) { return 77; }
-    int failures = run_case(2048, 128, 1, false);
+    int failures = check_loop_cd();
+    failures += run_case(2048, 128, 1, false);
     failures += run_case(2048, 128, 9, false);
     failures += run_case(37, 11, 65, true);
     return failures ? 1 : 0;

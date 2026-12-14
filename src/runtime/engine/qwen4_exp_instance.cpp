@@ -167,6 +167,7 @@ Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> sou
                                                .media_preprocess_threads = options.media_preprocess_threads,
                                                .vision_max_merged_tokens = options.vision_max_merged_tokens,
                                                .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
+                                               .loop_cd_by_effort        = options.loop_cd,
                                                .thinking_budget_message  = options.thinking_budget_message})),
       capacity(options.max_context) {}
 
@@ -246,7 +247,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         report(options, DiagnosticLevel::Info,
                "Qwen4 loop adapter: " + std::to_string(t.loop_passes) + " pass(es), " +
                std::to_string(t.attention_layers) + " attention and " + std::to_string(t.gdn_layers) +
-               " recurrent visits (" + options.loop_adapter.filename().string() + ")");
+               " recurrent visits (" + options.loop_adapter.filename().string() + ")" +
+               (t.loop_cd ? " LoopCD enabled (omega=0.15, first exit, high/xhigh requests only)" : " LoopCD off"));
     }
     // The RAM ledger (design §19.3.7): the experts take what the reserve and every other planned
     // allocation leave, before anything is pinned or read. It is planned below with the Program's options.
@@ -864,6 +866,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         if (const auto& draft = instance->model->info().draft_artifact_id) { add_identity(";draft=", *draft); }
         if (const auto& loop = instance->model->info().loop_artifact_id) {
             add_identity(";loop=", *loop);
+            if (instance->model->config().text.loop_v22) { signature += ";entry=v22"; }
+            if (options.loop_cd) { signature += ";loopcd=first:0.15:effort-v1"; }
             signature += ";passes=" + std::to_string(instance->model->config().text.loop_passes);
         }
         const models::qwen4_exp::PrefixCachePersistence loaded = instance->program->attach_prefix_cache_file(

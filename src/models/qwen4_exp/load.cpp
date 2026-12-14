@@ -124,15 +124,21 @@ void configure_loop(const artifact::Directory& directory, TextConfig& text, cons
     using artifact::Json;
     if (!directory.companion || directory.components.size() != 1 || !directory.components.contains("loop") ||
         directory.bindings.size() != 46 || !directory.uses.empty()) {
-        throw ArtifactError("expected the standalone step-40 loop component with 46 FP32 parameters");
+        throw ArtifactError("expected the standalone Qwen4 loop component with 46 FP32 parameters");
     }
     const auto& config = directory.component("loop").config;
-    const Json expected = {{"architectures", {"Qwen4ExpLoopAdapter"}}, {"core_layers", {12, 28}},
-                           {"passes", 3}, {"gate_slots", 7}, {"trained_passes", 3},
-                           {"entry_rank", 128}, {"mixer_rank", 128}, {"mixer_layers", {15, 19, 23, 27}},
-                           {"hc_count", 4}, {"hidden_size", 2048}, {"delta_scale", "rms_match"},
-                           {"checkpoint_sha256", "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f"}};
-    if (config != expected) { throw ArtifactError("unsupported Qwen4 loop adapter configuration or checkpoint"); }
+    constexpr auto step40 = "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f";
+    constexpr auto v22    = "c1c81ce74de1d82389cdc172cbd4ff01404f2877853b45532389dcbdbb0f54cc";
+    const auto matches = [&](const char* digest) {
+        return config == Json{{"architectures", {"Qwen4ExpLoopAdapter"}}, {"core_layers", {12, 28}},
+                              {"passes", 3}, {"gate_slots", 7}, {"trained_passes", 3},
+                              {"entry_rank", 128}, {"mixer_rank", 128}, {"mixer_layers", {15, 19, 23, 27}},
+                              {"hc_count", 4}, {"hidden_size", 2048}, {"delta_scale", "rms_match"},
+                              {"checkpoint_sha256", digest}};
+    };
+    if (!matches(step40) && !matches(v22)) {
+        throw ArtifactError("unsupported Qwen4 loop adapter configuration or checkpoint");
+    }
     if (text.hidden_size != 2048 || text.hc.streams != 4 || text.num_hidden_layers != 40 || text.ple.layer >= 12) {
         throw ArtifactError("the loop adapter requires the Qwen4-35B-A3B target geometry");
     }
@@ -142,6 +148,11 @@ void configure_loop(const artifact::Directory& directory, TextConfig& text, cons
         }
     }
     text.loop_passes = options.loop_passes.value_or(3);
+    if (options.loop_cd && (!matches(v22) || text.loop_passes != 3)) {
+        throw ArtifactError("--loop-cd requires the v2.2 adapter with three passes");
+    }
+    text.loop_v22 = matches(v22);
+    text.loop_cd = options.loop_cd;
     if (text.loop_passes < 1 || text.loop_passes > 3) { throw ArtifactError("--loop-passes must be 1, 2 or 3"); }
     if (text.loop_passes > 1 && (options.lossless || options.reference)) {
         throw ArtifactError("multi-pass loop execution has no lossless or design-reference route");
@@ -556,8 +567,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->loop_reader = std::make_unique<artifact::Reader>(options.loop_adapter);
         configure_loop(out->loop_reader->directory(), out->config.text, options);
         out->info.loop_artifact_id = out->loop_reader->artifact_id();
-    } else if (options.loop_passes) {
-        throw ArtifactError("--loop-passes requires --loop-adapter");
+    } else if (options.loop_passes || options.loop_cd) {
+        throw ArtifactError("--loop-passes and --loop-cd require --loop-adapter");
     }
     if (!options.lora.empty()) { out->lora = bind_lora(options.lora, out->config.text, options.lora_scale); }
     if (options.dflash2() && options.purpose == EnginePurpose::Generation) {

@@ -186,6 +186,8 @@ struct NgramRowGate {
 };
 
 struct ForwardBatch {
+    // Device bytes in packed batch order, one per request. Rewritten on every graph replay.
+    const std::uint8_t* loop_cd_mask = nullptr;
     Tensor ids;        // I32 [T]
     Tensor positions;  // I32 [T]: KV position of each column
     Tensor rope_positions;   // I32 [T, 3] axis-major: RoPE position of each column
@@ -328,7 +330,8 @@ public:
     // chunk are the same.
     void begin_call(const ForwardBatch& batch, const Tensor* logits);
     void embed(const ForwardBatch& batch, Tensor& residual);
-    void enter_loop_visit(std::uint32_t visit, Tensor& residual, Tensor& anchor, Tensor& previous);
+    void enter_loop_visit(std::uint32_t visit, Tensor& residual, Tensor& anchor, Tensor& previous,
+                          Tensor first_exit = {}, const std::uint8_t* mask = nullptr, int width = 1);
     void layer(std::uint32_t visit, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap = nullptr,
                const Tensor* pre_norm = nullptr, const Tensor* next_norm_weight = nullptr,
                Tensor* next_norm_out = nullptr);

@@ -50,6 +50,7 @@ std::string prefill_signature(const Model& model) {
                {"lossless", t.lossless},
                {"design_reference", t.design_reference}};
     // Reconstructing a recurrent prefix traverses the core once per pass.
+    if (t.loop_cd) { facts["loop_cd_omega"] = 0.15; }
     if (t.loop_passes > 1) { facts["loop_passes"] = t.loop_passes; }
     if (config.vision) {
         const auto& v   = *config.vision;

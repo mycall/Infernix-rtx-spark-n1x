@@ -13,6 +13,7 @@ struct LoopGateRow {
 struct LoopEntry {
     Tensor state_norm, anchor_norm, down, up;
     LoopGateRow state_gate, mix_gate;
+    bool preserve_state_gain = false; // v2.2 uses ns*rms(anchor) instead of match(ns,anchor)
 };
 
 struct LoopMixer {
@@ -35,6 +36,11 @@ struct LoopMixer {
 void loop_stack_entry(const Tensor& anchor, const Tensor& previous, std::int32_t streams,
                       const LoopEntry& weights, Tensor& out, WorkspaceArena& workspace,
                       cudaStream_t stream);
+
+// Extrapolate from the first core exit and preserve the final exit's RMS over the full column.
+// Optional device mask has one byte per sequence of consecutive columns.
+void loop_cd_hidden(Tensor& last, const Tensor& first, cudaStream_t stream,
+                    const std::uint8_t* mask = nullptr, int sequence_width = 1);
 
 // n = previous/rms(previous)*norm, delta = up^T down^T n.
 // x <- x + g_kappa*x + g_gamma*match(delta,x). Only x is updated, in place.

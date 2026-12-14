@@ -140,7 +140,17 @@ struct PreparedTapHints {
     std::vector<runtime::prefix_cache::TapHint> hints;
 };
 
+[[nodiscard]] inline bool use_loop_cd(const PromptOptions& options) {
+    return options.enable_thinking.value_or(true) &&
+           (options.reasoning_effort == ReasoningEffort::High || options.reasoning_effort == ReasoningEffort::XHigh);
+}
+
 struct PreparedPromptData {
+    bool loop_cd = false;
+    // The coda KV and recurrent state differ even for identical prompt tokens.
+    [[nodiscard]] std::uint64_t cache_extra(std::uint64_t media) const noexcept {
+        return loop_cd ? media ^ 0xb7a14d3f62ac5189ULL : media;
+    }
     // Proposal-only sources, never part of target tokens, positions or cache identity.
     std::vector<std::vector<TokenId>> ngram_sources;
     // Bounded structural sources (tool schema skeletons + prompt entities) for L3-resident fast lookup.

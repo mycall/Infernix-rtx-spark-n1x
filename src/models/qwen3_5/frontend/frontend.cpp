@@ -669,6 +669,7 @@ public:
                 "Frontend requires the parsed model tokenizer and public token domain");
         }
         markers               = output_marker_tokens(*tokenizer);
+        loop_cd_by_effort = options.loop_cd_by_effort;
         ngram_sources_enabled = options.ngram_sources_enabled;
         ngram_archive_enabled = options.ngram_archive_enabled;
         if (ngram_archive_enabled) {
@@ -742,6 +743,7 @@ public:
     StopPolicy defaults;
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
+    bool loop_cd_by_effort = false;
     bool ngram_sources_enabled = false;
     bool ngram_archive_enabled = false;
     std::vector<TokenId> ngram_think_open, ngram_think_close;
@@ -1127,6 +1129,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                                                  engine_tool_marker_index, leading_boundary,
                                                  result.identity.rewrite_checkpoint);
     validate_context_cache_hints(cache_hints, message_count, rendered_markers, cache_boundaries);
+    result.loop_cd = impl_->loop_cd_by_effort && use_loop_cd(options);
     detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
     if (impl_->ngram_sources_enabled) {
         fi::check_preparation_control(control, "ngram index");

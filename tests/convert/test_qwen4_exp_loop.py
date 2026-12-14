@@ -40,7 +40,7 @@ def release():
     return Path(source), Path(target)
 
 
-def test_step40_overlay_matches_author_weights(tmp_path, release):
+def test_release_overlay_matches_author_weights(tmp_path, release):
     source, target = release
     out = tmp_path / "loop.infernix"
     main(["--model", str(target), "--components", "loop", "--source", f"loop={source}",
@@ -77,10 +77,12 @@ def test_step40_overlay_matches_author_weights(tmp_path, release):
 @pytest.mark.parametrize(("field", "value", "error"), [
     ("layers.28.linear_attn.in_proj_a.lora_b", 0.125, "nonzero projection"),
     ("workspace_entry.g_state_pass", float("nan"), "non-finite"),
-    ("workspace_entry.g_mix_base", 1.25, "published step-40 SHA-256"),
+    ("workspace_entry.g_mix_base", 1.25, "published SHA-256"),
 ])
-def test_step40_incompatible_parameters_refused(tmp_path, release, field, value, error):
+def test_release_incompatible_parameters_refused(tmp_path, release, field, value, error):
     source, target = release
+    if field.endswith(".lora_b") and json.loads(source.with_suffix(".json").read_bytes())["step"] == 180:
+        pytest.skip("v2.2 contains no LoRA projections")
     path = tmp_path / source.name
     shutil.copyfile(source, path)
     with SafetensorsSource(path) as store:

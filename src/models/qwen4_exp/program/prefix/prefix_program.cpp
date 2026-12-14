@@ -437,6 +437,7 @@ bool ProgramImpl::prefix_await_sibling(const qwen3_5::PreparedPromptData& prompt
         // A replaying lane plans no taps (its blocks are already cached up to its frontier).
         if (lane.phase == Phase::Free || !lane.prefix.reuse || !lane.prompt || lane.replay) { continue; }
         const auto& sibling = qwen3_5::PreparedPromptAccess::view(*lane.prompt);
+        if (prompt.loop_cd != sibling.loop_cd) { continue; }
         // The waiting request keeps at least one prompt token to prefill.
         const std::size_t limit = std::min<std::size_t>(n - 1U, lane.prompt_tokens);
         const auto equal        = static_cast<std::uint32_t>(
@@ -774,7 +775,7 @@ qwen3_5::PreparedPromptData ProgramImpl::ledger_prompt(const qwen3_5::PreparedPr
         }
     }
     const std::uint64_t trailing = prefix_trailing_extra(prompt);
-    const bool extras            = !prompt.block_extras.empty();
+    const bool extras            = prompt.loop_cd || !prompt.block_extras.empty();
     for (std::size_t b = out.block_hashes.size(); b < n / kBlock; ++b) {
         const std::uint64_t previous = b == 0 ? pc::kRootLookupHash : out.block_hashes[b - 1];
         const std::span<const TokenId> tokens(out.token_ids.data() + b * kBlock, kBlock);
@@ -969,7 +970,7 @@ std::uint64_t ProgramImpl::prefix_trailing_extra(const qwen3_5::PreparedPromptDa
     for (const auto& range : qwen3_5::detail::vision_ranges(prompt)) {
         cumulative = qwen3_5::detail::accumulate_vision(cumulative, range.key);
     }
-    return cumulative;
+    return prompt.cache_extra(cumulative);
 }
 
 std::optional<pc::SnapshotRef> ProgramImpl::prefix_resident(const Lane& lane) const {

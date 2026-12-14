@@ -37,6 +37,7 @@ struct ServeOptions {
     std::string artifact_path;
     std::filesystem::path lora_path;
     std::filesystem::path loop_adapter;
+    bool loop_cd = false;
     std::optional<std::uint32_t> loop_passes; // unset uses the adapter's three trained passes
     float lora_scale = 1.0F;
     std::filesystem::path ablate_sidecar_path;

@@ -79,6 +79,10 @@ void prompt_block_keys(const PreparedPromptData& prompt, std::vector<std::uint64
             extras[block] = cumulative;
         }
     }
+    if (prompt.loop_cd) {
+        extras.resize(blocks);
+        for (auto& extra : extras) { extra = prompt.cache_extra(extra); }
+    }
     hashes = pc::block_lookup_hashes(prompt.token_ids, extras);
 }
 

@@ -38,6 +38,7 @@ struct LoadOptions {
     // Qwen4Exp DFlash2: the companion artifact of the drafter (SpeculativeOptions::draft_model).
     std::filesystem::path draft_model;
     std::filesystem::path loop_adapter;
+    bool loop_cd = false;
     std::optional<std::uint32_t> loop_passes;
     std::filesystem::path lora;
     float lora_scale = 1.0F;
@@ -148,6 +149,7 @@ struct LoadOptions {
             .expert_csf               = options.expert_csf,
             .draft_model              = options.speculative.draft_model,
             .loop_adapter             = options.loop_adapter,
+            .loop_cd                  = options.loop_cd,
             .loop_passes              = options.loop_passes,
             .lora                     = options.lora_path,
             .lora_scale               = options.lora_scale,

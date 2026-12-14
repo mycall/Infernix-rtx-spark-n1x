@@ -89,6 +89,7 @@ constexpr std::array kCliOptions{
     CliOption{"--ngram-cache-mib"},
     CliOption{"--loop-adapter"},
     CliOption{"--loop-passes"},
+    CliOption{"--loop-cd", false},
     CliOption{"--lora"},
     CliOption{"--lora-scale"},
     CliOption{"--ablate"},
@@ -345,6 +346,7 @@ std::string usage_text(const char* argv0) {
            "                                   probabilities favour (Qwen3.5/3.6: where\n"
            "                                   qualified, else the fastest fixed length)\n"
            "  --loop-adapter FILE       Qwen4-35B-A3B recurrent adapter companion\n"
+           "  --loop-cd                 v2.2 three-pass LoopCD, first exit, omega 0.15 (high/xhigh only)\n"
            "  --loop-passes N           core passes, 1 to 3 (adapter default 3)\n"
            "  --draft-model FILE       Qwen3.8-Flash-Next dflash2 (or auto): the DFlash2\n"
            "                           drafter's companion artifact (Qwen3.5/3.6 artifacts\n"
@@ -447,6 +449,8 @@ Options parse_options(int argc, char** argv) {
             options.ngram_cache_bytes = parse_u64(value(arg), "ngram-cache-mib") << 20;
         } else if (arg == "--loop-adapter") {
             options.loop_adapter = value(arg);
+        } else if (arg == "--loop-cd") {
+            options.loop_cd = true;
         } else if (arg == "--loop-passes") {
             options.loop_passes = parse_u32(value(arg), "loop-passes");
         } else if (arg == "--lora") {

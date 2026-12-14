@@ -7,6 +7,9 @@ param(
     [string]$ModelId = 'infernix-fastq',
     [ValidateRange(1,65535)][int]$Port = 18002,
     [ValidateSet('plain','mtp','dflash2')][string]$Backend,
+    [ValidateSet('none','minimal','low','medium','high','xhigh','max')][string]$ReasoningEffort = 'xhigh',
+    [switch]$LoopCD,
+    [switch]$ExpertA16,
     [string]$LoopAdapter,
     [ValidateRange(1,3)][int]$LoopPasses,
     [ValidateSet('off','stop','conclude')][string]$ReasoningLoop = 'conclude',
@@ -46,6 +49,14 @@ function Install-HubModelFiles {
 
 if (!$Backend) { $Backend = 'dflash2' }
 $flashNext = $Profile -eq 'flash-next'
+if ($LoopCD) {
+    if ($flashNext -or ($PSBoundParameters.ContainsKey('LoopPasses') -and $LoopPasses -ne 3)) {
+        throw '-LoopCD requires Qwen4 v2.2 with three passes.'
+    }
+    if (!$LoopAdapter) {
+        $LoopAdapter = Join-Path $HOME 'models/Looped-Qwen4-35B-A3B/v2.2/Qwen4-35B-A3B-v2.2-loop.infernix'
+    }
+}
 if ($flashNext) {
     $modelFile = 'Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix'
     $ngramFile = 'Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram'
@@ -80,7 +91,7 @@ if ($flashNext) {
     $modelFile = 'Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix'
     $ngramFile = 'Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram'
     $profileOptions = @('--vision', '--kv-dtype', 'int8', '--host-context-mib', '4096', '--max-concurrency', '8',
-        '--reasoning-effort', 'xhigh', '--temperature', '1', '--top-p', '0.95', '--top-k', '20', '--min-p', '0')
+        '--reasoning-effort', $ReasoningEffort.ToLowerInvariant(), '--temperature', '1', '--top-p', '0.95', '--top-k', '20', '--min-p', '0')
 }
 $modelPath = Join-Path $ModelDirectory $modelFile
 if (!(Test-Path -LiteralPath $modelPath -PathType Leaf)) {
@@ -96,7 +107,7 @@ $ngram = (Get-Item -LiteralPath $NgramPath).FullName
 $options = @(
     $model, '--model-id', $ModelId,
     '--ngram-volume', $ngram, '--ngram-residency', 'volume', '--ngram-cache-mib', '256',
-    '--max-context', '262144', '--kv-capacity', '524288', '--prefill-chunk', '16384',
+    '--max-context', '262144', '--kv-capacity', $(if ($flashNext) { '524288' } else { '1048576' }), '--prefill-chunk', '16384',
     '--pending-timeout-ms', '300000', '--preserve-thinking', '--restore-tool-reasoning',
     '--reasoning-loop', $ReasoningLoop.ToLowerInvariant(), '--tolerant-tool-calls',
     '--default-max-tokens', '32768', '--host', '127.0.0.1', '--port', $Port
@@ -109,9 +120,11 @@ if ($LoopPasses -gt 1 -and !$LoopAdapter) {
     if ($flashNext) { throw 'Supply a compatible -LoopAdapter for the selected model.' }
     $LoopAdapter = Join-Path $HOME 'models/Looped-Qwen4-35B-A3B/Qwen4-35B-A3B-step40-loop.infernix'
 }
+if ($LoopCD) { $options += '--loop-cd' }
 if ($LoopAdapter) {
     $options += @('--loop-adapter', (Get-Item -LiteralPath $LoopAdapter).FullName)
-    if ($PSBoundParameters.ContainsKey('LoopPasses')) { $options += @('--loop-passes', $LoopPasses) }
+    if ($LoopCD) { $options += @('--loop-passes', '3') }
+    elseif ($PSBoundParameters.ContainsKey('LoopPasses')) { $options += @('--loop-passes', $LoopPasses) }
 }
 if ($Backend -eq 'plain') {
     if ($PSBoundParameters.ContainsKey('NgramDraftTokens') -and $NgramDraftTokens -ne 0) {
@@ -123,7 +136,7 @@ if ($Backend -eq 'plain') {
         '--ngram-draft-tokens', $NgramDraftTokens, '--ngram-min-match', '8')
 }
 # The reproducible route uses the artifacts' A16 expert inputs.
-if ($Reproducible) { $options += '--reproducible' } else { $options += '--expert-a4-activations' }
+if ($Reproducible) { $options += '--reproducible' } elseif (!$ExpertA16) { $options += '--expert-a4-activations' }
 if ($Backend -eq 'dflash2') {
     $options += @('--draft-model', (Get-Item -LiteralPath $DraftPath).FullName)
 }

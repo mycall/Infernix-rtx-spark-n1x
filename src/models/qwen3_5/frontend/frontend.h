@@ -36,6 +36,7 @@ struct FrontendOptions {
     // processor defaults untouched.
     std::uint32_t vision_max_merged_tokens = 32768;
     bool ngram_sources_enabled             = false;
+    bool loop_cd_by_effort                = false;
     bool ngram_archive_enabled             = false;
     // End-of-thinking message injected when a request hits its thinking budget. Empty
     // preserves the built-in canonical control suffix; a message lacking the canonical

@@ -54,7 +54,7 @@ std::size_t ProgramImpl::walk_bytes(std::uint32_t tokens, std::size_t chunks) co
     // The residual stream, every chunk's io image, and an MoE group's input (xm BF16 [H, columns],
     // inject FP32 [S, columns]).
     const std::size_t moe = static_cast<std::size_t>(kWalkMoeColumns) * (2ULL * c_.hidden_size + 4ULL * c_.hc.streams);
-    const std::size_t stacks = c_.loop_passes > 1 ? 3U : 1U; // live residual, anchor, preceding core exit
+    const std::size_t stacks = c_.loop_stacks();
     return stacks * walk_align(2ULL * static_cast<std::size_t>(width_) * tokens) + chunks * walk_align(io_layout_.bytes) +
            walk_align(moe);
 }
@@ -140,7 +140,7 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
     }
     walk_.io_stride      = walk_align(io_layout_.bytes);
     walk_.residual_bytes = walk_align(2ULL * static_cast<std::size_t>(width_) * static_cast<std::size_t>(offset));
-    walk_.io_offset      = walk_.residual_bytes * (c_.loop_passes > 1 ? 3 : 1);
+    walk_.io_offset      = walk_.residual_bytes * c_.loop_stacks();
     walk_.moe_offset     = walk_.io_offset + n * walk_.io_stride;
     // MoE groups: consecutive chunks while their columns fit kWalkMoeColumns and the arena the calls
     // run in (WideWork of the span's widest chunk: the wide arena when it exceeds the static one's). A
@@ -402,7 +402,12 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
         anchor.data = static_cast<std::byte*>(residual.data) + walk_.residual_bytes;
         Tensor previous = residual;
         previous.data = static_cast<std::byte*>(anchor.data) + walk_.residual_bytes;
-        forward_->enter_loop_visit(l, residual, anchor, previous);
+        Tensor first_exit;
+        if (c_.loop_cd) {
+            first_exit = residual;
+            first_exit.data = static_cast<std::byte*>(previous.data) + walk_.residual_bytes;
+        }
+        forward_->enter_loop_visit(l, residual, anchor, previous, first_exit, fb.loop_cd_mask, fb.width);
     }
     forward_->layer_mixer(l, fb, residual, xm, inject);
     walk_capture(c, l); // the layer's state (the MoE writes none) at the chunk's end

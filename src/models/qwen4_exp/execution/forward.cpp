@@ -383,7 +383,7 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     if (c.loop_passes > 1) {
         // Anchor and previous core exit survive every layer. Only the adapter needs its scratch.
         bytes = std::max(bytes, w * t * bf * 2 + ops::loop_stack_workspace_bytes(dim(w), 128, columns));
-        bytes += w * t * bf * 2;
+        bytes += w * t * bf * (c.loop_stacks() - 1);
     }
     bytes += 64ULL << 20;
     return bytes;
@@ -440,16 +440,18 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
                        rank = dim(config_.hc.rank), W = dim(config_.residual_width());
     Tensor residual = work_.alloc(DType::BF16, {W, T});
     if (do_embed) { embed(batch, residual); }
-    Tensor anchor, previous;
+    Tensor anchor, previous, first_exit;
     if (config_.loop_passes > 1) {
         anchor = work_.alloc(DType::BF16, {W, T});
         previous = work_.alloc(DType::BF16, {W, T});
+        if (config_.loop_cd) { first_exit = work_.alloc(DType::BF16, {W, T}); }
     }
     Tensor pre_norm_buf;
     const Tensor* pre_norm    = nullptr;
     auto can_pre_norm_layer   = [&](std::uint32_t visit) {
         const auto next = layer_visit(config_, visit);
         const auto next_layer = next.layer;
+        if (config_.loop_cd && next_layer == kLoopStart + kLoopLayers) { return false; }
         // Entry and cross-pass mixers change the residual before this layer's norm.
         if (next.pass > 0 && (next_layer == kLoopStart || config_.layer_types[next_layer] == MixerKind::Attention)) {
             return false;
@@ -478,7 +480,9 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
             next_norm_weight = &parameters_.layers[layer_visit(config_, l + 1).layer].attn_hc.norm;
             next_norm_out    = &pre_norm_buf;
         }
-        if (config_.loop_passes > 1) { enter_loop_visit(l, residual, anchor, previous); }
+        if (config_.loop_passes > 1) {
+            enter_loop_visit(l, residual, anchor, previous, first_exit, batch.loop_cd_mask, batch.width);
+        }
         layer(l, batch, residual, tap, pre_norm, next_norm_weight, next_norm_out);
         pre_norm = next_norm_out;
     }
@@ -497,8 +501,10 @@ void Forward::embed(const ForwardBatch& batch, Tensor& residual) {
     ops::hyper_connection_expand(x0, dim(config_.hc.streams), residual, s);
 }
 
-void Forward::enter_loop_visit(std::uint32_t visit, Tensor& residual, Tensor& anchor, Tensor& previous) {
-    apply_loop_visit(config_, parameters_.loop, visit, residual, anchor, previous, work_, device_.stream);
+void Forward::enter_loop_visit(std::uint32_t visit, Tensor& residual, Tensor& anchor, Tensor& previous,
+                               Tensor first_exit, const std::uint8_t* mask, int width) {
+    apply_loop_visit(config_, parameters_.loop, visit, residual, anchor, previous, first_exit, work_, device_.stream,
+                     mask, width);
 }
 
 void Forward::layer(std::uint32_t visit, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap,

@@ -41,6 +41,9 @@ constexpr std::size_t kGraphRetryHeadroomBytes = std::size_t{1} << 30;
 
 void validate_engine_options(const EngineOptions& options, models::Architecture architecture,
                              bool offloaded_experts) {
+    if (options.loop_cd && (options.loop_adapter.empty() || options.loop_passes.value_or(3) != 3)) {
+        throw std::invalid_argument("--loop-cd requires the v2.2 adapter with three passes");
+    }
     if (options.loop_passes && options.loop_adapter.empty()) {
         throw std::invalid_argument("--loop-passes requires --loop-adapter");
     }

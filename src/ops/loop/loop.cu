@@ -120,7 +120,7 @@ void product(const Tensor& x, const Tensor& weight, Tensor& y, int count, cudaSt
 
 template <bool Entry>
 __global__ void apply(const bf16* base, const float* normalized, const float* delta,
-                      int width, int hidden, Gate first, Gate second, bf16* output) {
+                      int width, int hidden, Gate first, Gate second, bf16* output, bool preserve_gain) {
     __shared__ float sum_x[kThreads / kWarpSize], sum_d[kThreads / kWarpSize], sum_n[kThreads / kWarpSize];
     __shared__ float delta_scale, state_scale;
     const int start = blockIdx.x * hidden;
@@ -142,7 +142,7 @@ __global__ void apply(const bf16* base, const float* normalized, const float* de
     if (threadIdx.x == 0) {
         const float rms_x = sqrtf(x2 / hidden + kEps);
         delta_scale = rms_x * rsqrtf(d2 / hidden + kEps);
-        if constexpr (Entry) { state_scale = rms_x * rsqrtf(n2 / hidden + kEps); }
+        if constexpr (Entry) { state_scale = preserve_gain ? rms_x : rms_x * rsqrtf(n2 / hidden + kEps); }
     }
     __syncthreads();
     for (int i = threadIdx.x; i < hidden; i += kThreads) {
@@ -157,7 +157,8 @@ __global__ void apply(const bf16* base, const float* normalized, const float* de
 template <bool Entry>
 void update(const Tensor& base, const Tensor& previous, int streams, const Tensor& state_norm,
             const Tensor* anchor_norm, const Tensor& down, const Tensor& up, const LoopGateRow& a,
-            const LoopGateRow& b, Tensor& out, WorkspaceArena& workspace, cudaStream_t stream) {
+            const LoopGateRow& b, Tensor& out, WorkspaceArena& workspace, cudaStream_t stream,
+            bool preserve_gain = false) {
     const int width = previous.ne[0], columns = previous.ne[1], rank = down.ne[1];
     if (streams <= 0 || width <= 0 || width > std::numeric_limits<int>::max() / 2 ||
         width % streams || columns <= 0 || rank <= 0) {
@@ -192,13 +193,52 @@ void update(const Tensor& base, const Tensor& previous, int streams, const Tenso
         product(buffers.normalized, down, buffers.projected, count, stream);
         product(buffers.projected, up, buffers.delta, count, stream);
         apply<Entry><<<grid, kThreads, 0, stream>>>(x, normalized, static_cast<const float*>(buffers.delta.data),
-                                                    width, hidden, first, second, static_cast<bf16*>(out.data) + offset);
+                                                    width, hidden, first, second, static_cast<bf16*>(out.data) + offset,
+                                                    preserve_gain);
         CUDA_CHECK(cudaGetLastError());
         column += count;
     }
 }
 
+// Qwen4's vLLM reference flattens the four HC streams before LoopCD.
+// One block per token, with FP32 reductions and a single BF16 rounding.
+__global__ void contrast(bf16* last, const bf16* first, int width, const std::uint8_t* mask,
+                         int sequence_width) {
+    if (mask && !mask[blockIdx.x / sequence_width]) { return; }
+    __shared__ float sum_x[kThreads / kWarpSize], sum_y[kThreads / kWarpSize], scale;
+    const auto offset = static_cast<std::size_t>(blockIdx.x) * width;
+    last += offset;
+    first += offset;
+    float x2 = 0, y2 = 0;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float x = __bfloat162float(last[i]);
+        const float y = x + 0.15F * (x - __bfloat162float(first[i]));
+        x2 = fmaf(x, x, x2);
+        y2 = fmaf(y, y, y2);
+    }
+    x2 = block_reduce_sum<kThreads>(x2, sum_x);
+    y2 = block_reduce_sum<kThreads>(y2, sum_y);
+    if (threadIdx.x == 0) { scale = sqrtf(x2 / width + kEps) / sqrtf(y2 / width + kEps); }
+    __syncthreads();
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float x = __bfloat162float(last[i]);
+        last[i] = __float2bfloat16((x + 0.15F * (x - __bfloat162float(first[i]))) * scale);
+    }
+}
+
 } // namespace
+
+void loop_cd_hidden(Tensor& last, const Tensor& first, cudaStream_t stream,
+                    const std::uint8_t* mask, int sequence_width) {
+    const int width = last.ne[0], columns = last.ne[1];
+    if (sequence_width <= 0 || columns % sequence_width || width <= 0 || columns <= 0 || !matrix(last, DType::BF16, width, columns) ||
+        !matrix(first, DType::BF16, width, columns) || last.data == first.data) {
+        throw std::invalid_argument("LoopCD requires distinct matching BF16 exit matrices");
+    }
+    contrast<<<columns, kThreads, 0, stream>>>(static_cast<bf16*>(last.data),
+                                               static_cast<const bf16*>(first.data), width, mask, sequence_width);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 std::size_t loop_stack_workspace_bytes(std::int32_t width, std::int32_t rank, std::int32_t columns) {
     WorkspaceLayoutBuilder layout;
@@ -209,7 +249,8 @@ std::size_t loop_stack_workspace_bytes(std::int32_t width, std::int32_t rank, st
 void loop_stack_entry(const Tensor& anchor, const Tensor& previous, std::int32_t streams,
                       const LoopEntry& weights, Tensor& out, WorkspaceArena& workspace, cudaStream_t stream) {
     update<true>(anchor, previous, streams, weights.state_norm, &weights.anchor_norm,
-                 weights.down, weights.up, weights.state_gate, weights.mix_gate, out, workspace, stream);
+                 weights.down, weights.up, weights.state_gate, weights.mix_gate, out, workspace, stream,
+                 weights.preserve_state_gain);
 }
 
 void loop_stack_mix(Tensor& x, const Tensor& previous, std::int32_t streams,

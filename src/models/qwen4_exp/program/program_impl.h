@@ -427,6 +427,7 @@ inline std::size_t align(std::size_t v) { return (v + 255) / 256 * 256; }
 inline constexpr std::size_t kFlushWords = 10; // an MR3 flush call's staging words
 
 struct IoLayout {
+    std::size_t loop_cd = 0;
     std::size_t ids = 0, positions = 0, rope = 0, block_rope = 0, slots = 0, rows = 0, columns = 0, gate = 0, divisor = 0,
                 ple_windows = 0, ngram = 0,
                 mtp_ids = 0, mtp_cells = 0, mtp_rope = 0, mtp_block_rope = 0, vision_columns = 0,
@@ -615,6 +616,7 @@ public:
     struct Lane {
         Phase phase          = Phase::Free;
         std::uint64_t epoch  = 0;
+        bool loop_cd = false;
         runtime::BeginSummary begin; // the Begin of the binding
         std::vector<std::int32_t> history; // prompt, then committed output
         std::uint32_t prompt_tokens = 0;
@@ -791,7 +793,8 @@ public:
         d.io.block_rope     = align(d.io.rope + 12ULL * columns);
         d.io.slots          = align(d.io.block_rope + 12ULL * lanes);
         d.io.rows           = align(d.io.slots + 4ULL * lanes);
-        d.io.columns        = align(d.io.rows + 4ULL * lanes);
+        d.io.loop_cd        = align(d.io.rows + 4ULL * lanes);
+        d.io.columns        = c.loop_cd ? align(d.io.loop_cd + lanes) : d.io.loop_cd;
         d.io.gate           = align(d.io.columns + 4ULL * columns);
         d.io.divisor        = d.io.gate + 4; // I32: plain decode's one-column CPU divisor this round
         d.io.ple_windows    = align(d.io.divisor + 4);
@@ -2091,6 +2094,7 @@ public:
             }
             prefix_pin(*selection);
         }
+        lane.loop_cd = data.loop_cd;
         lane.history.assign(data.token_ids.begin(), data.token_ids.end());
         lane.history.reserve(lane.history.size() + q.summary.effective_output_tokens + 1);
         lane.prompt_tokens  = static_cast<std::uint32_t>(lane.history.size());
@@ -2393,6 +2397,7 @@ public:
             selection->plan = {};
             prefix_pin(*selection);
         }
+        lane.loop_cd       = prompt.loop_cd;
         lane.history       = r.history;
         lane.prompt_tokens = r.prompt_tokens;
         lane.rope.prompt_tokens = r.prompt_tokens;
@@ -5114,6 +5119,7 @@ private:
                 stage_ngram(lanes_[lane], history, begin, width, 0, allow_mapped_cache);
             }
         }
+        if (c_.loop_cd) { host_io()[io_layout_.loop_cd] = std::byte(lanes_[lane].loop_cd); }
         host_lanes_[0] = static_cast<std::int32_t>(lane);
     }
 
@@ -5130,6 +5136,7 @@ private:
             columns[b]       = static_cast<std::int32_t>(b);
             slots[b]         = static_cast<std::int32_t>(lanes[b]);
             rows[b]          = static_cast<std::int32_t>(lanes[b]);
+            if (c_.loop_cd) { host_io()[io_layout_.loop_cd + b] = std::byte(lane.loop_cd); }
             host_lanes_[b]   = static_cast<std::int32_t>(lanes[b]);
             stage_call_rope(lane, static_cast<std::uint32_t>(positions[b]), 1, static_cast<std::int32_t>(lanes.size()),
                             static_cast<std::int32_t>(b), static_cast<std::int32_t>(lanes.size()), static_cast<std::int32_t>(b));
@@ -6410,6 +6417,7 @@ private:
         fb.positions     = Tensor(base + io_layout_.positions, DType::I32, {cols});
         fb.rope_positions   = Tensor(base + io_layout_.rope, DType::I32, {cols, 3});
         fb.block_start_rope = Tensor(base + io_layout_.block_rope, DType::I32, {batch, 3});
+        if (c_.loop_cd) { fb.loop_cd_mask = reinterpret_cast<const std::uint8_t*>(base + io_layout_.loop_cd); }
         fb.slots         = Tensor(base + io_layout_.slots, DType::I32, {batch});
         fb.table_rows    = Tensor(base + io_layout_.rows, DType::I32, {batch});
         fb.logit_columns = Tensor(base + io_layout_.columns, DType::I32, {logit_columns});
@@ -6693,6 +6701,7 @@ private:
             const std::int32_t p = positions[b];
             slots[b]             = static_cast<std::int32_t>(lanes[b]);
             rows[b]              = static_cast<std::int32_t>(lanes[b]);
+            if (c_.loop_cd) { host_io()[io_layout_.loop_cd + b] = std::byte(lane.loop_cd); }
             host_lanes_[b]       = static_cast<std::int32_t>(lanes[b]);
             if (tree_round) {
                 auto* tree_rows_host = reinterpret_cast<ops::SpeculativeTreeRow*>(spec_host(spec_layout_.tree_rows));

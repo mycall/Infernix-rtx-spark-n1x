@@ -77,14 +77,48 @@ the model if needed. Use `-DraftPath` for a converted companion elsewhere or
 `-Backend mtp` to use the built-in drafter.
 [DFlash2 companion](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix)
 
-For the trained Qwen4-35B-A3B step-40 adapter, convert the pinned checkpoint to a v3 companion once. The converter reads the local target's geometry and writes the FP32 entry and four mixers. In the converter's Python 3.11 environment, run these commands from the repository root.
+### Optional Qwen4-35B-A3B loop adapters
+
+The Qwen4 launcher requests 1,048,576 shared INT8 KV tokens. To try [v2.2 (step 180)](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/tree/1574631bdf25566d969a65292cc41234da4228c8), rebuild the native server and run the following from the repository root in the converter's Python 3.11 environment. This release uses only the workspace entry and four mixers. Load it with `-LoopAdapter`. Keep each download in its own directory because both releases use the same source filenames.
 
 ```powershell
 $base = "$HOME/models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix"
+$loopDir = "$HOME/models/Looped-Qwen4-35B-A3B/v2.2"
+$adapter = "$loopDir/Qwen4-35B-A3B-v2.2-loop.infernix"
+hf download sliderforthewin/Looped-Qwen4-35B-A3B ckpt_best.safetensors ckpt_best.json --revision 1574631bdf25566d969a65292cc41234da4228c8 --local-dir $loopDir
+python -m tools.convert --model $base --components loop --recipe loop_adapter --source "loop=$loopDir/ckpt_best.safetensors" --out $adapter --device cpu
+.\tools\run_qwen4_35b.ps1 -LoopAdapter $adapter -LoopPasses 3
+```
+
+#### Comparing LoopCD and ordinary recurrence
+
+The [published evaluation](https://github.com/jasontitus/loopedqwen/blob/24e130a42d1dab0196c242be71f6c8ae3f6ffb43/scripts/vllm_eval_v4_six_arm.py) separates ordinary three-pass recurrence from three passes with LoopCD. The latter requires `-LoopCD`. This switch selects the converted v2.2 file above and three passes. The native CLI and server use `--loop-cd` with `--loop-adapter FILE`. The startup log should show `LoopCD enabled (omega=0.15, first exit, high/xhigh requests only)`.
+
+The [Qwen4 vLLM implementation](https://github.com/jasontitus/loopedqwen/blob/24e130a42d1dab0196c242be71f6c8ae3f6ffb43/vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen4_exp.py) saves the first exit from layer 27. Before layer 28 the native implementation adds 0.15 times the difference between the final and first exits to the final exit, then restores the final exit's RMS across all four streams per token. With `-LoopCD`, only requests whose resolved reasoning effort is `high` or `xhigh` use this step. The Qwen4 launcher defaults to `xhigh`. Use `-ReasoningEffort medium` to make LoopCD inactive until a client requests a higher effort. Clients can override it with `reasoning_effort` in Chat Completions or `reasoning.effort` in Responses. Other levels, including `max`, bypass the contrast step and keep ordinary three-pass recurrence. Stock launches without the adapter are unchanged.
+
+The choice applies to the entire request, including prompt and answer tokens. Concurrent requests can use different settings. Prefixes computed with LoopCD are cached separately. This is independent of the `-ReasoningLoop` repetition guard.
+
+Use one command at a time. The first three isolate the effect of recurrence and LoopCD with A16 expert inputs and plain decoding. The remaining commands change one setting at a time. All use the same NVFP4 weights. A16 changes routed expert inputs and leaves the weights quantized.
+
+```powershell
+$v22 = "$HOME/models/Looped-Qwen4-35B-A3B/v2.2/Qwen4-35B-A3B-v2.2-loop.infernix"
+.\tools\run_qwen4_35b.ps1 -Backend plain -ExpertA16
+.\tools\run_qwen4_35b.ps1 -Backend plain -ExpertA16 -LoopAdapter $v22 -LoopPasses 3
+.\tools\run_qwen4_35b.ps1 -Backend plain -ExpertA16 -LoopCD
+.\tools\run_qwen4_35b.ps1 -Backend plain -LoopCD
+.\tools\run_qwen4_35b.ps1 -Backend dflash2 -LoopCD -NgramDraftTokens 0
+.\tools\run_qwen4_35b.ps1 -Backend dflash2 -LoopCD
+```
+
+Keep sampling, seed, context, concurrency and token budgets fixed. `-Backend plain` disables both DFlash2 and n-gram drafting. The model still needs its PLE volume. `-ExpertA16` leaves the other fast paths alone. Avoid changing `-Reproducible` between arms because it also changes execution and draft pruning. Earlier v2.2 runs used an extra normalization at workspace entry. Rebuild before collecting a fresh ordinary three-pass baseline. Existing converted v2.2 weights are compatible.
+
+To reproduce step 40, use the same `$base` and run the following after stopping any active server.
+
+```powershell
 $loopDir = "$HOME/models/Looped-Qwen4-35B-A3B"
 $adapter = "$loopDir/Qwen4-35B-A3B-step40-loop.infernix"
-python -m tools.convert --model $base --components loop --recipe loop_adapter --source "loop=$loopDir/ckpt_best.safetensors" --out $adapter --name Qwen4-35B-A3B-step40-loop --device cpu
-.\tools\run_qwen4_35b.ps1 -LoopAdapter $adapter
+hf download sliderforthewin/Looped-Qwen4-35B-A3B ckpt_best.safetensors ckpt_best.json --revision 7b08957d6bf36562a825e3c248285c37f6c361b6 --local-dir "$loopDir/step40"
+python -m tools.convert --model $base --components loop --recipe loop_adapter --source "loop=$loopDir/step40/ckpt_best.safetensors" --out $adapter --device cpu
 ```
 
 The Qwen4 launcher defaults to stock DFlash2. Use `-LoopPasses 2` or `-LoopPasses 3` to load the converted step-40 adapter at the path above. Use `-LoopAdapter` to supply a different path. An explicitly supplied adapter defaults to three passes. Combining it with `-LoopPasses 1` runs stock execution with the sidecar attached. Use `-Backend plain` for target-only decoding, or `-Backend mtp -NgramDraftTokens 0` for the bundled MTP head alone. Each mode uses the same PLE volume. `-Reproducible` selects deterministic execution with A16 expert inputs. The CLI and server accept `--loop-adapter FILE` and `--loop-passes 1|2|3`.

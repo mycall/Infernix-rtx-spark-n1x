@@ -25,7 +25,7 @@ std::vector<Parameters::LoopPass> prepare_loop_passes(const TextConfig& c, const
         const auto& e = weights.entry;
         Parameters::LoopPass params;
         params.entry = {vec(e.state_norm), vec(e.anchor_norm), tensor(e.down), tensor(e.up),
-                        gate(e.state_gate), gate(e.mix_gate)};
+                        gate(e.state_gate), gate(e.mix_gate), c.loop_v22};
         for (std::size_t i = 0; i < params.mixers.size(); ++i) {
             const auto& m = weights.mixers[i];
             params.mixers[i] = {vec(m.norm), tensor(m.down), tensor(m.up), gate(m.kappa), gate(m.gamma)};
@@ -36,11 +36,19 @@ std::vector<Parameters::LoopPass> prepare_loop_passes(const TextConfig& c, const
 }
 
 inline void apply_loop_visit(const TextConfig& config, const std::vector<Parameters::LoopPass>& passes,
-                             std::uint32_t visit, Tensor& residual, Tensor& anchor, Tensor& previous,
-                             WorkspaceArena& workspace, cudaStream_t stream) {
+                             std::uint32_t visit, Tensor& residual, Tensor& anchor, Tensor& previous, Tensor& first_exit,
+                             WorkspaceArena& workspace, cudaStream_t stream,
+                             const std::uint8_t* mask = nullptr, int width = 1) {
     const auto v = layer_visit(config, visit);
     const auto streams = static_cast<std::int32_t>(config.hc.streams);
+    // The first exit is distinct from both the pre-core anchor and the penultimate exit.
+    if (config.loop_cd && v.layer == kLoopStart + kLoopLayers) {
+        ops::loop_cd_hidden(residual, first_exit, stream, mask, width);
+    }
     if (v.layer == kLoopStart) {
+        if (config.loop_cd && v.pass == 1) {
+            CUDA_CHECK(cudaMemcpyAsync(first_exit.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, stream));
+        }
         Tensor& saved = v.pass == 0 ? anchor : previous;
         CUDA_CHECK(cudaMemcpyAsync(saved.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, stream));
         if (v.pass > 0) {

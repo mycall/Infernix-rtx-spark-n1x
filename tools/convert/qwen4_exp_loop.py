@@ -1,4 +1,4 @@
-"""Convert the trained Qwen4-35B-A3B step-40 loop to a standalone FP32 component."""
+"""Convert the trained Qwen4-35B-A3B step-40 or v2.2 loop to a standalone FP32 component."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from .sources.safetensors import SafetensorsSource
 MIXER_LAYERS = (15, 19, 23, 27)
 CORE = (12, 28)
 STEP40_SHA256 = "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f"
+V22_SHA256 = "c1c81ce74de1d82389cdc172cbd4ff01404f2877853b45532389dcbdbb0f54cc"
+RELEASES = {40: STEP40_SHA256, 180: V22_SHA256}
 
 
 def _release_config(metadata, target):
@@ -25,8 +27,8 @@ def _release_config(metadata, target):
             or target.get("layer_types") != (["linear_attention"] * 3 + ["full_attention"]) * 10):
         raise ValueError("loop adapter requires the Qwen4-35B-A3B 40-layer, 4 x 2048 stream target")
     if (metadata.get("format") != "looped-qwen4-exp-v1" or metadata.get("version") != 1
-            or metadata.get("step") != 40):
-        raise ValueError("expected Qwen4-35B-A3B step-40 loop metadata")
+            or metadata.get("step") not in RELEASES):
+        raise ValueError("expected Qwen4-35B-A3B step-40 or v2.2 loop metadata")
     expected = {
         "core_start": CORE[0], "core_end": CORE[1], "hc_count": 4, "hidden_size": 2048,
         "num_passes": 3, "max_trained_passes": 3, "max_passes": 8,
@@ -36,6 +38,8 @@ def _release_config(metadata, target):
         "coda_lora_rank": 16, "coda_lora_layers": 8, "gate_lora_rank": 16,
         "coda_gate_lora_rank": 0,
     }
+    if metadata["step"] == 180:
+        expected.update(lora_rank=0, coda_lora_rank=0, coda_lora_layers=0, gate_lora_rank=0, anchor_dropout=0.0)
     config = metadata.get("loop_config", {})
     for field, value in expected.items():
         if config.get(field) != value:
@@ -132,7 +136,7 @@ def build_companion(target: dict, source: SafetensorsSource) -> Model:
             raise ValueError("loop checkpoint SHA-256 differs from its metadata")
     model = Model({"loop": {"target": "text", "config": config}}, target=target)
     active = list(_active_fields(config))
-    projections = dict(_projection_fields(target, config["gate_slots"]))
+    projections = dict(_projection_fields(target, config["gate_slots"])) if metadata["step"] == 40 else {}
     shapes = {name: shape for name, _, shape, _, _ in active} | projections
     names = set(source.weight_map)
     if names != shapes.keys():
@@ -152,6 +156,6 @@ def build_companion(target: dict, source: SafetensorsSource) -> Model:
             values = values + 1.0
         model.add(Parameter(binding, output_shape, array_source(values, name),
                             direct_format="fp32", residency="loop"))
-    if config["checkpoint_sha256"] != STEP40_SHA256:
-        raise ValueError("unsupported Qwen4-35B-A3B checkpoint: expected the published step-40 SHA-256")
+    if config["checkpoint_sha256"] != RELEASES[metadata["step"]]:
+        raise ValueError("unsupported Qwen4-35B-A3B checkpoint: expected the published SHA-256 for this step")
     return model
