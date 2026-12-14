@@ -17,6 +17,7 @@ A from-scratch C++20/CUDA single-GPU inference engine tuned for **NVIDIA RTX Spa
 |---|---|---|---|
 | **Qwen3.8-Flash-Next** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ](https://huggingface.co/eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ) | `FastQ-RHT16` (`69.999 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP. |
 | **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) | `FastQ-RHT16` (`21.2 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP, DFlash2. |
+| **Qwen4-35B-A3B (Dense8)** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | `Dense8` (`21.8 GiB`), `--vision`, W4A16 two-term A4R experts, PLE n-gram volume, MTP, DFlash2. |
 | **Qwen4-35B-A3B DFlash2** | `Qwen4ExpForCausalLM` (draft) | [eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix) | Companion DFlash2 draft artifact (`525 MiB`) for `Qwen4-35B-A3B` via `--spec dflash2 --draft-model`. |
 | **Inkling 2 Mini** | — | [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | Pre-converted `.infernix` artifact. |
 | **Qwen3.5 / Qwen3.6 / Qwen3.8** | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | [huggingface.co/wallawalla47](https://huggingface.co/wallawalla47) | Dense and MoE checkpoints. |
@@ -67,11 +68,14 @@ These are observed native DFlash2 serving sessions. Both snapshots had one reque
 
 See the [paired throughput comparison](docs/gb10/20261204-changelog.md) for tests with prompts through 10,240 tokens.
 
-## Documentation
+[Upstream recipes, LoRA and Linux benchmarks](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10/blob/67173a204/README.md)
 
+## Documentation
 **User Guides**
 - [CLI Guide](docs/cli.md)
 - [HTTP Serving & API Reference](docs/serving.md)
+- [Serving Recipes](recipes/README.md)
+- [Launch Presets](presets/README.md)
 - [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md)
 - [Weight Conversion Guide](docs/weight-conversion.md)
 - [Perplexity & Quality Evaluation](docs/perplexity.md)

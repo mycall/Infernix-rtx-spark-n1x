@@ -10,6 +10,7 @@
 #include "runtime/contract/execution.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "text/unicode.h"
+#include "serve/translate.h"
 
 #include <nlohmann/json.hpp>
 
@@ -575,6 +576,30 @@ int test_declared_frontend_semantics() {
                   "unsupported declared tokenizer algorithm was accepted");
     }
     source.tokenizer_json = tokenizer.dump();
+    // Qwen4 checkpoints with tiktoken vocabularies declare normalizer=null and ignore_merges=true:
+    // no NFC composition, and unmerged multi-byte vocab tokens match whole words directly.
+    {
+        auto q4 = tokenizer;
+        q4["normalizer"]            = nullptr;
+        q4["model"]["ignore_merges"] = true;
+        q4["model"]["vocab"]["Cafe"] = 2001;
+        const fi::Tokenizer qwen4_tok(
+            {q4.dump(), source.tokenizer_config_json, source.generation_config_json});
+        failures += check(
+            qwen4_tok.encode("Cafe e\xcc\x81") ==
+                std::vector<int>{2001, fixture_byte_token(' '), fixture_byte_token('e'),
+                                 fixture_byte_token(0xcc), fixture_byte_token(0x81)},
+            "null-normalizer ignore_merges=true tokenizer should preserve NFD bytes and match whole vocab words");
+
+        auto mismatched_q4                     = q4;
+        mismatched_q4["model"]["ignore_merges"] = false;
+        failures += check(
+            throws_invalid_argument([&] {
+                (void)fi::Tokenizer(
+                    {mismatched_q4.dump(), source.tokenizer_config_json, source.generation_config_json});
+            }),
+            "null normalizer with ignore_merges=false was accepted");
+    }
     for (auto member : {&FrontendResources::preprocessor_config_json,
                         &FrontendResources::video_preprocessor_config_json}) {
         auto original = nlohmann::json::parse(source.*member);
@@ -2792,8 +2817,10 @@ int test_constrained_tool_disagreement_is_request_scoped(const Frontend& fronten
     choice.mode          = infernix::ToolChoiceMode::Required;
     choice.allowed_names = std::vector<std::string>{"save_doc"};
 
-    // Interrupted strict 2-param quoted_close before the second required parameter yields no
-    // premature call; attempting EOS there is request-scoped (RequestOutputError).
+    // Strict 2-param call missing required `footer` yields no premature call when interrupted
+    // before </tool_call>, and throws request-scoped RequestOutputError at grammar preview time
+    // if closed early at </tool_call> (decoder-level finish() disagreement is covered separately in
+    // test_tool_call_parser.cpp and infernix_engine_output_error_test).
     {
         infernix::PromptInput input;
         input.options.enable_thinking = false;
@@ -2804,69 +2831,106 @@ int test_constrained_tool_disagreement_is_request_scoped(const Frontend& fronten
         const auto prompt = frontend.prepare(std::move(input));
         auto session      = frontend.make_output_session(
             prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
-        const auto bad = fixture_tokenizer().encode(
-            "<tool_call>\n<function=save_doc>\n<parameter=doc>\nonly_doc\n</parameter>\n</function>\n"
-            "</tool_call>");
-        (void)session.preview_model(bad, static_cast<std::uint32_t>(bad.size()),
+        const auto truncated = fixture_tokenizer().encode(
+            "<tool_call>\n<function=save_doc>\n<parameter=doc>\nonly_doc\n</parameter>\n");
+        (void)session.preview_model(truncated, static_cast<std::uint32_t>(truncated.size()),
                                     infernix::FinishReason::OutputLimit);
         (void)session.commit_preview();
         failures += check(session.take_tool_calls().empty(),
-                          "interrupted 2-param quoted_close published a premature call");
+                          "interrupted 2-param call published a premature call");
 
         auto eos_session = frontend.make_output_session(
             prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
-        std::vector<infernix::TokenId> with_eos = bad;
-        with_eos.push_back(6);
+        const auto closed_early = fixture_tokenizer().encode(
+            "<tool_call>\n<function=save_doc>\n<parameter=doc>\nonly_doc\n</parameter>\n</function>\n"
+            "</tool_call>");
         failures += check(throws_request_output_error([&] {
                               (void)eos_session.preview_model(
-                                  with_eos, static_cast<std::uint32_t>(with_eos.size() + 10),
+                                  closed_early, static_cast<std::uint32_t>(closed_early.size() + 10),
                                   infernix::FinishReason::OutputLimit);
                               (void)eos_session.commit_preview();
                           }),
-                          "constrained tool refusal did not throw RequestOutputError");
+                          "early close missing required parameter did not throw RequestOutputError");
     }
 
-    // Valid quoted closing tags inside `doc` before `footer` succeed and publish complete deltas.
+    // Overrun past `</tool_call>` on a strict single-parameter tool throws request-scoped
+    // RequestOutputError at grammar preview time, never emits `</parameter>` in streamed tool-call
+    // deltas, and recovers cleanly to a valid single call via discard_preview() + EOS.
     {
+        const std::string single_schema =
+            R"({"type":"function","function":{"name":"save_one","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"],"additionalProperties":false}}})";
+        infernix::ToolChoice single_choice;
+        single_choice.mode          = infernix::ToolChoiceMode::Required;
+        single_choice.parallel      = false;
+        single_choice.allowed_names = std::vector<std::string>{"save_one"};
+
         infernix::PromptInput input;
         input.options.enable_thinking = false;
-        input.options.tool_jsons.push_back(schema);
+        input.options.tool_jsons.push_back(single_schema);
         input.messages.push_back(
             {.role  = infernix::ChatRole::User,
              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}}}});
         const auto prompt = frontend.prepare(std::move(input));
-        auto session      = frontend.make_output_session(
-            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
-        const std::string doc_val = "line1\n</parameter>\n</function>\n</tool_call>\nline2";
-        const std::string full =
-            "<tool_call>\n<function=save_doc>\n<parameter=doc>\n" + doc_val +
-            "\n</parameter>\n<parameter=footer>\ndone\n</parameter>\n</function>\n</tool_call>";
-        const auto tokens = fixture_tokenizer().encode(full);
-        (void)session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size() + 10),
-                                    infernix::FinishReason::OutputLimit);
-        const auto mid_out = session.commit_preview();
-        std::string streamed_args;
-        bool saw_complete = false;
-        for (const auto& delta : mid_out.tool_calls()) {
-            streamed_args += delta.arguments;
-            saw_complete |= delta.complete;
+
+        for (const std::string& overrun :
+             {std::string("<tool_call>\n<function=save_one>\n<parameter=x>\nA\n</parameter>\n"
+                          "</function>\n</tool_call>\n{\"fake\": 1}"),
+              std::string("<tool_call>\n<function=save_one>\n<parameter=x>\nA\n</parameter>\n"
+                          "</function>\n</tool_call>\n{\"fake\": 1}\n</parameter>\n</function>\n</tool_call>")}) {
+            auto session = frontend.make_output_session(
+                prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, single_choice);
+            auto tokens = fixture_tokenizer().encode(overrun);
+            tokens.push_back(6);
+            std::string streamed_args;
+            const bool threw = throws_request_output_error([&] {
+                for (std::size_t at = 0; at < tokens.size(); ++at) {
+                    (void)session.preview_model(std::span<const infernix::TokenId>(&tokens[at], 1),
+                                                static_cast<std::uint32_t>(tokens.size() + 10),
+                                                infernix::FinishReason::OutputLimit);
+                    const auto out = session.commit_preview();
+                    for (const auto& delta : out.tool_calls()) { streamed_args += delta.arguments; }
+                }
+            });
+            failures += check(threw, "OutputSession accepted overrun past </tool_call>");
+            failures += check(streamed_args.find("</parameter>") == std::string::npos,
+                              "OutputSession streamed </parameter> in tool-call delta");
         }
+
+        // Verify discard_preview() + clean EOS recovery after a rejected overrun token.
+        auto recovery = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, single_choice);
+        const auto clean_tokens = fixture_tokenizer().encode(
+            "<tool_call>\n<function=save_one>\n<parameter=x>\nA\n</parameter>\n</function>\n</tool_call>");
+        (void)recovery.preview_model(clean_tokens, static_cast<std::uint32_t>(clean_tokens.size() + 10),
+                                     infernix::FinishReason::OutputLimit);
+        const auto mid = recovery.commit_preview();
+        std::string recovery_args;
+        for (const auto& delta : mid.tool_calls()) { recovery_args += delta.arguments; }
+
+        const auto bad_tail = fixture_tokenizer().encode("\n{\"fake\": 1}");
+        failures += check(throws_request_output_error([&] {
+                              (void)recovery.preview_model(
+                                  std::span<const infernix::TokenId>(bad_tail.data(), 1), 10,
+                                  infernix::FinishReason::OutputLimit);
+                          }),
+                          "OutputSession accepted post-</tool_call> overrun token");
+        recovery.discard_preview();
+
         const std::array<infernix::TokenId, 1> eos{6};
-        const auto eos_decision = session.preview_model(eos, 10, infernix::FinishReason::OutputLimit);
+        const auto eos_decision =
+            recovery.preview_model(eos, 10, infernix::FinishReason::OutputLimit);
         failures += check(eos_decision.finish_reason == infernix::FinishReason::StopToken,
-                          "complete quoted_close call did not reach StopToken");
-        const auto term_out = session.commit_preview();
-        for (const auto& delta : term_out.tool_calls()) {
-            streamed_args += delta.arguments;
-            saw_complete |= delta.complete;
-        }
-        const auto calls = session.take_tool_calls();
-        failures += check(saw_complete && calls.size() == 1 &&
-                              nlohmann::json::parse(calls[0].arguments_json).at("doc") == doc_val &&
-                              nlohmann::json::parse(calls[0].arguments_json).at("footer") == "done" &&
-                              nlohmann::json::parse(streamed_args) ==
-                                  nlohmann::json::parse(calls[0].arguments_json),
-                          "OutputSession quoted_close did not publish terminal tool call and deltas");
+                          "OutputSession did not reach StopToken after discarding overrun token");
+        const auto end_out = recovery.commit_preview();
+        for (const auto& delta : end_out.tool_calls()) { recovery_args += delta.arguments; }
+        const auto calls = recovery.take_tool_calls();
+        failures += check(calls.size() == 1 && calls[0].name == "save_one" &&
+                              nlohmann::json::parse(calls[0].arguments_json) ==
+                                  nlohmann::json{{"x", "A"}} &&
+                              nlohmann::json::parse(recovery_args) ==
+                                  nlohmann::json::parse(calls[0].arguments_json) &&
+                              recovery_args.find("</parameter>") == std::string::npos,
+                          "OutputSession discard_preview recovery failed after overrun refusal");
     }
     return failures;
 }
@@ -3184,6 +3248,32 @@ int test_reasoning_loop_guard(const Frontend& frontend) {
                               session.thinking_stats().loop_detected && !session.thinking_stats().applied,
                           "Conclude without room for the control did not stop");
     }
+    // The content guard: after the thinking closes, a dash run in the answer is stopped. The
+    // periodic window (2,048 characters) is above the observed 1,344-dash run, so the trailing-run
+    // measure is what fires.
+    {
+        auto session = frontend.make_output_session(
+            thinking_prompt(frontend), {}, {},
+            infernix::ThinkingControlOptions{.content_guard = infernix::ReasoningLoopAction::Stop});
+        std::vector<infernix::TokenId> tokens = fixture_tokens("Reasoning.\n");
+        tokens.push_back(kFixtureThinkCloseToken);
+        const std::vector<infernix::TokenId> dashes = fixture_tokenizer().encode(std::string(3000, '-'));
+        tokens.insert(tokens.end(), dashes.begin(), dashes.end());
+        const auto decision = run(session, tokens, 1'000'000);
+        failures += check(decision.finish_reason == infernix::FinishReason::OutputLimit,
+                          "content guard did not stop a dash run");
+        auto tool = frontend.make_output_session(
+            thinking_prompt(frontend), {}, {},
+            infernix::ThinkingControlOptions{.content_guard = infernix::ReasoningLoopAction::Stop});
+        auto call = fixture_tokens("Reasoning.\n");
+        call.push_back(kFixtureThinkCloseToken);
+        call.push_back(kFixtureToolCallToken);
+        const auto argument = fixture_tokens("\n<function=write>\n<parameter=text>\n");
+        call.insert(call.end(), argument.begin(), argument.end());
+        call.insert(call.end(), dashes.begin(), dashes.end());
+        failures += check(!run(tool, call, 1'000'000).finished(),
+                          "answer guard truncated a tool argument");
+    }
     return failures;
 }
 
@@ -3278,6 +3368,29 @@ int test_open_reasoning_tool_recovery() {
 // Active tool constraints (both Automatic lazy grammar and Basic) reject custom stop strings.
 int test_stop_strings_skip_tool_calls() {
     const Frontend frontend = make_frontend(resources());
+    // Exercise the real serving translation into the real CPU frontend, not a copied expression.
+    // The old adapter's special-token preservation made this ordinary auto request fail.
+    infernix::serve::GenerationRequest request;
+    request.tools.push_back({.name="fixture", .input_schema_json=R"({"type":"object","properties":{},"additionalProperties":false})"});
+    infernix::PromptInput api_input;
+    api_input.options.enable_thinking = false;
+    api_input.messages.push_back({.role = infernix::ChatRole::User,
+        .parts = {{.kind = infernix::MessagePartKind::Text, .text = "hello"}}});
+    api_input.options.tool_jsons.push_back(R"({"type":"function","function":{"name":"fixture","parameters":{"type":"object","properties":{},"additionalProperties":false}}})");
+    auto api_prompt = frontend.prepare(std::move(api_input));
+    for (const auto mode : {infernix::ToolConstraintMode::Automatic, infernix::ToolConstraintMode::Basic}) {
+        request.tool_choice.constraints = mode;
+        for (const auto architecture : {"Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM", "Qwen4ExpForCausalLM"}) {
+            auto translated = infernix::serve::to_request_options(request, {}, {}, false, architecture);
+            auto session = frontend.make_output_session(api_prompt, translated.stop, translated.output,
+                translated.execution.thinking, translated.constraint, translated.tool_choice);
+            if (!session.constrained()) throw std::runtime_error("translated Qwen auto/basic request lost its grammar");
+            if (translated.output.preserve_special_tokens) throw std::runtime_error("translated Qwen output conflicts with grammar");
+        }
+    }
+    request.tool_choice.constraints = infernix::ToolConstraintMode::Automatic;
+    if (!infernix::serve::to_request_options(request, {}, {}, false, "Inkling2LoopForCausalLM").output.preserve_special_tokens)
+        throw std::runtime_error("unconstrained Inkling presentation changed");
     infernix::PromptInput input;
     input.messages.push_back({.role  = infernix::ChatRole::User,
                               .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
@@ -4422,10 +4535,102 @@ int test_next_turn_history() {
     return failures;
 }
 
-int main() try {
+int test_qwen4_backported_framing() {
+    const auto source = read_template_fixture(INFERNIX_SOURCE_DIR "/tools/chat_templates/qwen4_35b-a3b.jinja");
+    const auto compiled = fi::CompiledChatTemplate::resolve(source);
+    if (compiled.reasoning_format().open != "<think>" ||
+        compiled.reasoning_format().close != "</think>" || !compiled.calls_joined())
+        throw std::runtime_error("Qwen4 template framing was not probed exactly");
+    FrontendResources selected=resources(source);
+    const Frontend frontend = make_frontend(selected, false);
+    const fi::Tokenizer tokenizer({selected.tokenizer_json,selected.tokenizer_config_json,selected.generation_config_json});
+    const auto eos=frontend.default_stop_policy().token_ids.front();
+    const std::string declaration = R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})";
+    const auto call = [](std::string value) { return "<tool_call>\n<function=bash>\n<parameter=command>\n" + value + "\n</parameter>\n</function>\n</tool_call>"; };
+    int failures = 0;
+    for (bool thinking : {false, true}) {
+        infernix::PromptInput input;
+        input.messages.push_back({.role=infernix::ChatRole::User,
+            .parts={{.kind=infernix::MessagePartKind::Text,.text="hello"}}});
+        input.options.enable_thinking=thinking;
+        input.options.preserve_thinking=true;
+        input.options.tool_jsons={declaration};
+        auto prompt=frontend.prepare(input);
+        for (auto mode : {infernix::ToolConstraintMode::Automatic,infernix::ToolConstraintMode::Basic}) {
+            infernix::ToolChoice choice;choice.constraints=mode;
+            auto make_session=[&] { return frontend.make_output_session(prompt,{}, {}, {}, {},choice); };
+            const std::string body=(thinking ? "plan</think>" : "")+call("x")+call("y");
+            auto ids=tokenizer.encode(body);ids.push_back(eos);
+            // Every actual generated token must be admitted, including a joined second call.
+            auto session=make_session();std::vector<std::uint32_t> mask((tokenizer.vocab_size()+31)/32);
+            for (auto id:ids) {
+                std::fill(mask.begin(),mask.end(),0);(void)session.grammar_masks({},mask);
+                if (!(mask[id/32]&(1u<<(id%32)))) throw std::runtime_error("Qwen4 exact-token walk refused a generated framing token");
+                auto decision=session.preview_model(std::span<const infernix::TokenId>(&id,1),4096,infernix::FinishReason::OutputLimit);
+                if (decision.accepted_tokens!=1) throw std::runtime_error("framing walk did not consume one token");
+                (void)session.commit_preview();
+            }
+            const Published whole=publish_rounds(make_session,ids,0);
+            failures+=check(whole.reasoning==(thinking?"plan":"") && whole.content.empty() &&
+                whole.calls==std::vector<std::string>{R"(bash {"command":"x"})",R"(bash {"command":"y"})"},"Qwen4 joined calls did not publish exact reasoning/arguments");
+            failures+=check(publish_rounds(make_session,ids,1)==whole && publish_rounds(make_session,ids,3)==whole,"Qwen4 framing depends on stream chunk boundaries");
+            // Re-render the reply through the real template and compare the body IDs exactly.
+            std::vector<fi::ChatMessage> history{{.role=infernix::ChatRole::User,.parts={fi::ChatPart::text_part("hello")}},
+                {.role=infernix::ChatRole::Assistant,.reasoning_content=whole.reasoning,
+                 .tool_calls={{.id="one",.name="bash",.arguments_json=R"({"command":"x"})"},
+                              {.id="two",.name="bash",.arguments_json=R"({"command":"y"})"}}}};
+            fi::ChatRenderOptions options;options.add_generation_prompt=false;options.enable_thinking=thinking;
+            options.preserve_thinking=true;options.tool_jsons={declaration};
+            const auto rendered=compiled.render(history,options).text;
+            const std::string header="<|im_start|>assistant\n";
+            const auto begin=rendered.rfind(header)+header.size();const auto end=rendered.find("<|im_end|>",begin);
+            const auto expected=tokenizer.encode(std::string("<think>")+(thinking?"plan":"")+"</think>"+call("x")+call("y"));
+            failures+=check(tokenizer.encode(rendered.substr(begin,end-begin))==expected,"Qwen4 published reply did not echo to identical history token IDs");
+        }
+        // Explicit none still has a grammar and accepts an answer immediately after the bare close.
+        infernix::ToolChoice none;none.mode=infernix::ToolChoiceMode::None;
+        auto make_plain=[&] { return frontend.make_output_session(prompt,{}, {}, {}, {},none); };
+        auto plain=tokenizer.encode(std::string(thinking?"plan</think>":"")+"READY");plain.push_back(eos);
+        auto published=publish_rounds(make_plain,plain,1);
+        failures+=check(published.content=="READY" && published.calls.empty(),"Qwen4 none/plain output lost its first answer bytes");
+        if (thinking) {
+            auto session=frontend.make_output_session(prompt,{});
+            auto close=tokenizer.encode("plan</think>");auto dec=session.preview_model(close,4096,infernix::FinishReason::OutputLimit);
+            failures+=check(dec.prefix_execution_split_after==close.size(),"Qwen4 bare close did not establish the history execution boundary");
+        }
+    }
+    // A supplied old-style thinking-budget close must be serialized in Qwen4's own framing.
+    infernix::models::qwen3_5::FrontendOptions configured;configured.vision_enabled=false;
+    configured.max_context=100000;configured.thinking_budget_message="Finish\n</think>\n\n";
+    auto controlled=make_frontend(selected,configured);
+    infernix::PromptInput budget_input;budget_input.options.enable_thinking=true;
+    budget_input.messages.push_back({.role=infernix::ChatRole::User,.parts={{.kind=infernix::MessagePartKind::Text,.text="hello"}}});
+    auto p=controlled.prepare(budget_input);
+    auto session=controlled.make_output_session(p,{}, {},infernix::ThinkingControlOptions{.budget=1});
+    (void)session.preview_model(std::array<infernix::TokenId,1>{0},4096,infernix::FinishReason::OutputLimit);(void)session.commit_preview();
+    const auto pending=session.pending_control_tokens();
+    failures+=check(tokenizer.decode(pending)=="Finish</think>","Qwen4 budget control kept another template's close serialization");
+    std::cout<<"Qwen4 framing: mask walks, joined calls, stream chunks, history ID echo, none, prefix boundary and budget control checked\n";
+    return failures;
+}
+
+int main(int argc, char** argv) try {
     const FrontendResources owned = resources();
     const Frontend frontend       = make_frontend(owned);
     int failures                  = 0;
+    if (argc == 2 && std::string_view(argv[1]) == "--framing-only") return test_qwen4_backported_framing();
+    if (argc == 2 && std::string_view(argv[1]) == "--api-tools-only") {
+        failures += test_stop_strings_skip_tool_calls();
+        failures += test_tools_and_json_output();
+        failures += test_constrained_tool_disagreement_is_request_scoped(frontend);
+        failures += test_tool_call_marker_by_token_identity();
+        failures += test_reasoning_split(frontend);
+        failures += test_constrained_thinking_control(frontend);
+        failures += test_grammar_refusal_is_request_scoped(frontend);
+        failures += test_tool_history_arguments();
+        return failures == 0 ? 0 : 1;
+    }
+    failures += test_qwen4_backported_framing();
     failures += test_declared_frontend_semantics();
     failures += test_ngram_proposal_only_sources();
     failures += test_tokenizer_config_merge();

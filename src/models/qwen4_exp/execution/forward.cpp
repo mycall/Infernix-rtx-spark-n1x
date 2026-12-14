@@ -165,25 +165,26 @@ bool linear_projects_head_rows(const LinearParameters& rows) {
             ops::linear_column_invariant_route(rows.weight.qtype, rows.weight.n, rows.weight.k));
 }
 
-// The screened-lm-head fast path's logits for the columns of x (at most 16): every row from the head's
+// The screened-lm-head fast path's logits for the columns of x (at most 64): every row from the head's
 // 2-bit screen, and each column's near-best public rows with text_head_logits' bits (a BF16 or Q8 head).
-void screened_text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& logits, WorkspaceArena& work,
-                               cudaStream_t s) {
+void screened_text_head_logits(const Parameters& parameters, const Tensor& x, const ops::ScreenedHeadPolicy& policy,
+                               Tensor& logits, WorkspaceArena& work, cudaStream_t s) {
     if (!parameters.output_head_screen || (parameters.output_head_q8 && parameters.output_head_q8->is_ggml())) {
         throw std::logic_error("Qwen4Exp forward: a screened head round needs the head's screen and a BF16 or Q8 head");
     }
     const std::int32_t valid = dim(parameters.model.resources().public_token_count);
     if (parameters.output_head_q8) {
         ops::screened_head_logits(x, Tensor{}, parameters.output_head_q8->weight, *parameters.output_head_screen, valid,
-                                  kScreenedHeadPolicy, logits, work, s);
+                                  policy, logits, work, s);
     } else {
         ops::screened_head_logits(x, parameters.output_head, Weight{}, *parameters.output_head_screen, valid,
-                                  kScreenedHeadPolicy, logits, work, s);
+                                  policy, logits, work, s);
     }
 }
 
 void screened_text_head_compact(const Parameters& parameters, const Tensor& x,
-                                const ForwardBatch::ScreenedCompactOut& out, WorkspaceArena& work, cudaStream_t s) {
+                                const ops::ScreenedHeadPolicy& policy, const ForwardBatch::ScreenedCompactOut& out,
+                                WorkspaceArena& work, cudaStream_t s) {
     if (!parameters.output_head_screen || (parameters.output_head_q8 && parameters.output_head_q8->is_ggml())) {
         throw std::logic_error("Qwen4Exp forward: a screened head round needs the head's screen and a BF16 or Q8 head");
     }
@@ -193,10 +194,10 @@ void screened_text_head_compact(const Parameters& parameters, const Tensor& x,
     Tensor counts            = out.counts;
     if (parameters.output_head_q8) {
         ops::screened_head_compact(x, Tensor{}, parameters.output_head_q8->weight, *parameters.output_head_screen,
-                                   valid, kScreenedHeadPolicy, ids, logits, counts, work, s);
+                                   valid, policy, ids, logits, counts, work, s);
     } else {
         ops::screened_head_compact(x, parameters.output_head, Weight{}, *parameters.output_head_screen, valid,
-                                   kScreenedHeadPolicy, ids, logits, counts, work, s);
+                                   policy, ids, logits, counts, work, s);
     }
 }
 
@@ -208,8 +209,12 @@ void shared_swiglu(const Tensor& x, const LinearParameters& gate_up, Tensor& out
     // and verification widths, the tuned GEMM then SwiGLU beyond; NVFP4 on Qwen4-35B's [1024, 2048] at <= 32 tokens.
     if ((x.ne[0] == 2560 && out.ne[0] == 640 &&
          (gate_up.weight.qtype == QType::Q8_G32_FP16 || gate_up.weight.qtype == QType::Q4_G64_FP16 ||
-          (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16))) ||
-        (x.ne[0] == 2048 && out.ne[0] == 512 && gate_up.weight.qtype == QType::NVFP4 && x.ne[1] <= 32)) {
+          is_mxfp6(gate_up.weight.qtype) || (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16))) ||
+        (x.ne[0] == 2048 && out.ne[0] == 512 &&
+         ((gate_up.weight.qtype == QType::Q8_G32_FP16 &&
+           ops::has_route(routes, ops::LinearRoutes::Q8SlicedK)) ||
+          is_mxfp6(gate_up.weight.qtype) ||
+          (gate_up.weight.qtype == QType::NVFP4 && x.ne[1] <= 32)))) {
         ops::linear_swiglu(x, gate_up.weight, out, gate_up.policy, work, s, routes);
         return;
     }
@@ -251,12 +256,13 @@ ops::QsaGeometry qsa_geometry(const TextConfig& c) {
 
 Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceArena& work,
                  ForwardState state, ForwardKV kv, ForwardExperts experts, std::int32_t max_context,
-                 ForwardFastPaths fast_paths)
+                 ForwardFastPaths fast_paths, ScreenedHeadStats screened_stats)
     : parameters_(parameters), config_(parameters.model.config().text), device_(device), work_(work),
       state_(std::move(state)), kv_(std::move(kv)), experts_(std::move(experts)), max_context_(max_context),
       fast_(fast_paths),
       rope_(ops::prepare_rope(dim(config_.rope.rotary_dim), config_.rope.theta,
-                              {config_.rope.yarn_factor, config_.max_position_embeddings})) {
+                              {config_.rope.yarn_factor, config_.max_position_embeddings})),
+      screened_stats_(screened_stats) {
     if (state_.gdn == nullptr || state_.gdn->layer_count() != config_.gdn_layers ||
         state_.qsa_tails.size() != config_.attention_layers || kv_.layers.size() != config_.attention_layers ||
         experts_.frames.size() != config_.num_hidden_layers) {
@@ -285,6 +291,26 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
         }
     }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
+}
+
+ops::ScreenedHeadPolicy Forward::screened_policy(bool proposal, const Tensor& x, cudaStream_t s) {
+    ops::ScreenedHeadPolicy policy = kScreenedHeadPolicy;
+    if (screened_stats_.counters == nullptr) { return policy; }
+    policy.counters = screened_stats_.counters + (proposal ? 0 : 1);
+    if (screened_stats_.audit_logits != nullptr && x.ne[1] <= ops::kScreenedHeadMaxColumns) {
+        if (proposal && parameters_.draft_head.rows.has_value()) {
+            const std::int32_t rows = parameters_.draft_head.rows->weight.n;
+            Tensor exact(screened_stats_.audit_logits, DType::FP32, {rows, x.ne[1]});
+            ops::projection_fp32(x, parameters_.draft_head.rows->weight, exact, s);
+            policy.audit_exact_logits = static_cast<const float*>(exact.data);
+        } else if (!proposal) {
+            const std::int32_t rows = dim(config_.vocab_size);
+            Tensor exact(screened_stats_.audit_logits, DType::FP32, {rows, x.ne[1]});
+            text_head_logits(parameters_, x, exact, work_, s);
+            policy.audit_exact_logits = static_cast<const float*>(exact.data);
+        }
+    }
+    return policy;
 }
 
 Forward::~Forward() {
@@ -383,8 +409,11 @@ void Forward::begin_call(const ForwardBatch& batch, const Tensor* logits) {
             throw std::invalid_argument("Qwen4Exp forward: layer waits do not match the layers");
         }
     }
-    // Prefill chunks and forced tokens run eagerly; decode and verification rounds may be captured.
-    eager_chunk_ = batch.verify == nullptr && batch.width > 1;
+    // Prefill chunks and forced tokens run eagerly; decode and verification rounds may be captured. A
+    // streamed call is a prefill chunk at any width: a layer walk's one-token chunk run as a decode call
+    // took its experts beside the span's stream ring and read 2.6-12 nats off its cold prefill
+    // (candidates SA-12; the walk keeps a one-token last call on its own for coalescing).
+    eager_chunk_ = batch.verify == nullptr && (batch.width > 1 || batch.stream);
     // Below GDN's chunked-matrix crossover the temporal and incremental calls evaluate the same
     // direct recurrence. Its input projections, residual mixers and shared experts must use the
     // same arithmetic too, regardless of how many consecutive positions we submit together.
@@ -776,9 +805,11 @@ void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits
         ops::gather_columns(final_x, batch.logit_columns, last, s);
     }
     if (batch.screened_compact != nullptr) {
-        screened_text_head_compact(parameters_, last, *batch.screened_compact, work_, s);
+        const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/false, last, s);
+        screened_text_head_compact(parameters_, last, policy, *batch.screened_compact, work_, s);
     } else if (batch.screened_head) {
-        screened_text_head_logits(parameters_, last, *logits, work_, s);
+        const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/false, last, s);
+        screened_text_head_logits(parameters_, last, policy, *logits, work_, s);
     } else {
         text_head_logits(parameters_, last, *logits, work_, s);
     }
@@ -894,6 +925,12 @@ Tensor Forward::ple_embedding(const PleParameters& p, const ForwardBatch& batch)
         }
         return e;
     }
+    // BF16 rows are the embedding itself: rows [W, heads] of a column are e[h * W + j] (ple_embed's
+    // order). Checked before the gated upload is enqueued, so a refused call leaves nothing on the
+    // stream (upstream 7aa1b85a).
+    if (format == NgramRowFormat::Bf16 && batch.ngram_rows.ne[0] != 2 * dim(config_.ple.head_width())) {
+        throw std::invalid_argument("Qwen4Exp forward: BF16 n-gram rows must be 2 x head width bytes");
+    }
     if (const NgramRowGate* gate = batch.ngram_gate) {
         // The upload never triggers dependents early, so even where ple_embed is a programmatic
         // dependent it still starts only once the copy has completed.
@@ -904,9 +941,6 @@ Tensor Forward::ple_embedding(const PleParameters& p, const ForwardBatch& batch)
     if (format == NgramRowFormat::Bf16) {
         // BF16 rows are the embedding itself: rows [W, heads] of a column are e[h * W + j] (ple_embed's
         // order), so the rows are read in place.
-        if (batch.ngram_rows.ne[0] != 2 * dim(config_.ple.head_width())) {
-            throw std::invalid_argument("Qwen4Exp forward: BF16 n-gram rows must be 2 x head width bytes");
-        }
         e = Tensor(batch.ngram_rows.data, DType::BF16, {dim(config_.ple.embed_dim), T});
     } else {
         e = work_.alloc(DType::BF16, {dim(config_.ple.embed_dim), T});
@@ -983,8 +1017,11 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     const bool fused_conv =
         fast_.gdn_conv_fused && decode &&
         ((H == 2560 && C + VW == 16384 &&
-          (p.projection.weight.qtype == QType::Q8_G32_FP16 || p.projection.weight.qtype == QType::NVFP4)) ||
-         (H == 2048 && C + VW == 12288 && p.projection.weight.qtype == QType::NVFP4));
+          (p.projection.weight.qtype == QType::Q8_G32_FP16 || p.projection.weight.qtype == QType::NVFP4 ||
+           is_mxfp6(p.projection.weight.qtype))) ||
+         (H == 2048 && C + VW == 12288 &&
+          (p.projection.weight.qtype == QType::Q8_G32_FP16 || p.projection.weight.qtype == QType::NVFP4 ||
+           is_mxfp6(p.projection.weight.qtype))));
     Tensor qkv;
     if (!fused_conv) { qkv = batch.verify != nullptr ? records.conv.view({C, T}) : work_.alloc(DType::BF16, {C, T}); }
     Tensor z  = work_.alloc(DType::BF16, {VW, T});
@@ -1022,8 +1059,12 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
         } else if ((H == 2560 && C + VW == 16384 &&
                     (p.projection.weight.qtype == QType::Q8_G32_FP16 ||
                      p.projection.weight.qtype == QType::FP8_E4M3FN_G32_E8M0 ||
+                     is_mxfp6(p.projection.weight.qtype) ||
                      p.projection.weight.qtype == QType::NVFP4)) ||
-                   (H == 2048 && C + VW == 12288 && p.projection.weight.qtype == QType::NVFP4)) {
+                   (H == 2048 && C + VW == 12288 &&
+                    (p.projection.weight.qtype == QType::Q8_G32_FP16 ||
+                     is_mxfp6(p.projection.weight.qtype) ||
+                     p.projection.weight.qtype == QType::NVFP4))) {
             // Q8 (Dense8), MXFP8 (FP4-Local) and NVFP4 (W4Dense): the projection writes q/k/v and z
             // to their destinations itself.
             if (invariant_a3b_call() && T > 1) {
@@ -1047,7 +1088,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     // recurrence (gated_delta_net_replay_record_conv, the same bits as the composed kernels below; design §19.3.38).
     const bool has_tree    = batch.verify != nullptr && batch.verify->tree_rows.data != nullptr;
     const bool replay_conv = batch.verify != nullptr && !has_tree && batch.width <= ops::kGdnReplayConvMaxWidth &&
-                             NK == 16 && NV == 48 && DK == 128 && DV == 128;
+                             NK == 16 && (NV == 32 || NV == 48) && DK == 128 && DV == 128;
     // Verification and prefill chunks evaluate the gates once for their recurrence; decode evaluates
     // them inside the recurrent update, except a GGUF import's (its third input holds A itself), whose
     // decode takes them from gdn_gating_direct too.
@@ -1160,7 +1201,9 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
     const std::int32_t QW = dim(a.query_width()), KW = dim(a.key_width()), D = dim(a.head_dim);
     const std::int32_t IH = dim(config_.qsa.index_heads), ID = dim(config_.qsa.index_head_dim);
     const std::int32_t index_rows = IH * ID + ID;
-    scan_input(x, scan_layer_, ActivationScan::Site::QsaInput);
+    // The MTP block's K/V-only chunk (in a prefill chunk, after the last layer) is no layer's attention
+    // input: scan_layer_ still names the last layer.
+    if (!call.kv_only) { scan_input(x, scan_layer_, ActivationScan::Site::QsaInput); }
     const bool ggml = p.projection.is_ggml() && p.projection.input_perm == nullptr &&
                       (!p.index_projection || (p.index_projection->is_ggml() && p.index_projection->input_perm == nullptr));
     Tensor q, gate, k, v, iq, ik;
@@ -1453,11 +1496,13 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t visit
         };
         // A linear's weights, at most `cap` bytes of them.
         const auto add_linear = [&](const LinearParameters& linear, std::int32_t k, std::size_t cap) {
-            if (linear.weight.qtype == QType::FP8_E4M3FN_G32_E8M0) {
-                // MXFP8: every stage of its route reads codes and group scales together, and the scale
-                // plane follows the codes, so it warms first (1/32 of the code bytes).
+            if (linear.weight.qtype == QType::FP8_E4M3FN_G32_E8M0 || is_mxfp6(linear.weight.qtype)) {
+                // MXFP8 / MXFP6: every stage of its route reads codes and group scales together, and the scale
+                // plane follows the codes, so it warms first.
                 const std::size_t scale_bytes = static_cast<std::size_t>(linear.weight.n) * (linear.weight.k / 32);
-                const std::size_t code_bytes  = static_cast<std::size_t>(linear.weight.n) * linear.weight.k;
+                const std::size_t code_bytes =
+                    static_cast<std::size_t>(linear.weight.n) *
+                    (is_mxfp6(linear.weight.qtype) ? (linear.weight.k / 4) * 3 : linear.weight.k);
                 add(linear.weight.scales, std::min(scale_bytes, cap));
                 add(linear.weight.qdata, std::min(code_bytes, cap - std::min(scale_bytes, cap)));
                 return;
@@ -1560,6 +1605,11 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t visit
         ops::moe_experts_prepare(x, source, max_jobs, expert_ws.data, outputs, experts_.shared_stream);
         CUDA_CHECK(cudaEventRecord(experts_.shared_events[3], experts_.shared_stream));
     }
+    const bool early_shared = side && !early && source.staging_slots == 0 && !streamed_chunk;
+    if (early_shared) {
+        CUDA_CHECK(cudaEventRecord(experts_.shared_events[0], s));
+        CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[0], 0));
+    }
     const Tensor* rows[] = {&p.router, &p.shared_score};
     if (fast_.router_mma && T >= kRouterMmaMinColumns) {
         ops::projection_fp32_router_mma(x, rows, logits, s);
@@ -1642,11 +1692,6 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t visit
             source.overlap_stream = nullptr;
             source.fetch          = {}; // nothing is SSD-only: an unserved record would fail the call
         }
-    }
-    const bool early_shared = side && !early && source.staging_slots == 0 && streaming == nullptr;
-    if (early_shared) {
-        CUDA_CHECK(cudaEventRecord(experts_.shared_events[0], s));
-        CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[0], 0));
     }
     const bool planned = route_plans && ops::moe_route_dispatch_plan(logits, K, routing, dispatch, route_log, x, source,
                                                                      max_jobs, expert_ws.data, outputs, s);
@@ -1751,6 +1796,7 @@ void Forward::run_mtp(const MtpCall& call) {
         throw std::logic_error("Qwen4Exp forward: the MTP drafter is not loaded");
     }
     if (call.batch <= 0 || call.width <= 0 || call.ids.numel() != call.batch * call.width ||
+        call.residuals.ne[0] != dim(config_.residual_width()) ||
         call.residuals.ne[1] != call.batch * call.width || (!call.kv_only && call.width != 1) ||
         call.rope_positions.ne[0] != call.batch * call.width || call.rope_positions.ne[1] != 3 ||
         call.block_start_rope.ne[0] != call.batch || call.block_start_rope.ne[1] != 3) {
@@ -1908,7 +1954,8 @@ void Forward::mtp_block(const MtpCall& call, const Tensor& rows) {
             Tensor sample_logprobs = call.sample_logprobs;
             if (screened) {
                 Tensor unmapped;
-                ops::screened_head_top(final_x, head.rows->weight, *head.screen, valid, kScreenedHeadPolicy, sample_rows,
+                const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/true, final_x, s);
+                ops::screened_head_top(final_x, head.rows->weight, *head.screen, valid, policy, sample_rows,
                                        sample_logprobs, unmapped, unmapped, work_, s);
             } else {
                 ops::top_logprobs(narrow, valid, sample_rows, sample_logprobs, s);
@@ -1927,7 +1974,8 @@ void Forward::mtp_block(const MtpCall& call, const Tensor& rows) {
             Tensor top_row = work_.alloc(DType::I32, {1, T});
             Tensor logprob = call.draft_logprobs.data != nullptr ? Tensor(call.draft_logprobs.data, DType::FP32, {1, T})
                                                                  : work_.alloc(DType::FP32, {1, T});
-            ops::screened_head_top(final_x, head.rows->weight, *head.screen, valid, kScreenedHeadPolicy, top_row, logprob,
+            const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/true, final_x, s);
+            ops::screened_head_top(final_x, head.rows->weight, *head.screen, valid, policy, top_row, logprob,
                                    head.token_ids, drafts, work_, s);
         } else if (call.draft_logprobs.data != nullptr) {
             // The top row and its log-probability in one pass (same rows, same tie order as argmax).

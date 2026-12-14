@@ -28,11 +28,9 @@ constexpr Registration kSwitches[] = {
     // extents and a per-round draft log path. Draft-only.
     {"INFERNIX_TMP_QWEN35_MTP_CALIBRATED", Scope::Qwen3_5, Kind::Flag},
     {"INFERNIX_TMP_QWEN35_MTP_DRAFT_LOG", Scope::Qwen3_5, Kind::Value},
-    // The scheduler's decode share (runtime/engine/engine_core.h, decode_share_from_environment): a
-    // prefill unit's share of decode batches and the remaining tokens below which it stops. Same bits.
-    {"INFERNIX_TMP_DECODE_SHARE", Scope::All, Kind::Value},
-    {"INFERNIX_TMP_DECODE_SHARE_MIN_TOKENS", Scope::All, Kind::Value},
     // Flash-Next's prefill walk step while another lane decodes (models/qwen4_exp/program/prefill_walk.cpp).
+    // Flash-Next's layer-stepped prefill (program_impl.h run_prefill_stepped; CU1b A/B): the call's
+    // layers per step, 1..64; unset runs the whole call. Same bits as the whole call.
     {"INFERNIX_TMP_DECODE_SHARE_WALK_TOKENS", Scope::Qwen4Exp, Kind::Value},
     // Diagnostic: the CPU team's rates on 32 records in three memories, logged at startup
     // (runtime/expert_offload/expert_offload.cpp, cpu_probe_detail; candidates §11.2 OR-08).
@@ -63,7 +61,7 @@ constexpr Registration kSwitches[] = {
     // Offloaded-expert caches: =<fraction> (0, 1]; a prompt whose reused prefix covers at least that much
     // of it neither scores its prefill routes nor seeds its experts (Flash-Next: models/qwen4_exp/program/
     // program_impl.h apply_prompt_routes; the 122B: models/qwen3_5/program/offload.cpp end_pass; candidates
-    // CF-01). Same bits (placement only).
+    // CF-01). Parsed by continuing_prompt(). Same bits (placement only).
     {"INFERNIX_TMP_CONTINUING_PROMPT", Scope::All, Kind::Value},
     // Diagnostic: =<dir>; after each prompt's prefill on a BF16 KV cache, its K and V pages are written
     // there with their layout (models/qwen3_5/program/kv_dump.cpp; tools/kv_lossless_count counts the
@@ -101,6 +99,10 @@ constexpr Registration kSwitches[] = {
     // (models/qwen4_exp/program/program_impl.h screened_round; 2026-12-05). Default on; =0 restores the
     // screened verification rounds (A/B arm).
     {"INFERNIX_TMP_SCREENED_VERIFY", Scope::Qwen4Exp, Kind::Value},
+    // Flash-Next: runs a shadow exact-head projection beside screened proposal/LM-head calls to count
+    // how often the exact head's argmax lies outside the 2-bit screen's candidate set or misses top-1
+    // (models/qwen4_exp/execution/forward.cpp).
+    {"INFERNIX_TMP_SCREENED_HEAD_AUDIT", Scope::Qwen4Exp, Kind::Flag},
     // Flash-Next univer-trees: when set, suppresses root-fork tree verification for A/B attribution.
     {"INFERNIX_TMP_NO_UNIVER_TREES", Scope::Qwen4Exp, Kind::Flag},
     {"INFERNIX_TMP_GRAPH_EDGES", Scope::Every, Kind::Value},
@@ -179,6 +181,16 @@ GwShape read_gw_shape() {
     return {static_cast<int>(rows), static_cast<int>(stages)};
 }
 
+double read_continuing_prompt() {
+    const auto v = value("INFERNIX_TMP_CONTINUING_PROMPT");
+    if (!v) { return 0.0; }
+    double fraction = 0.0;
+    if (!parse_double(*v, fraction) || !(fraction > 0.0 && fraction <= 1.0)) {
+        malformed("INFERNIX_TMP_CONTINUING_PROMPT", *v, "a fraction in (0, 1]");
+    }
+    return fraction;
+}
+
 OffloadSwitches read_offload() {
     OffloadSwitches s;
     const auto reject = [&](const char* name, const std::string& v) { s.errors.push_back(std::string(name) + "=" + v); };
@@ -253,15 +265,7 @@ double number(std::string_view name, double fallback, double lo, double hi) {
 }
 
 double continuing_prompt() {
-    static const double fraction = []() {
-        const auto v = value("INFERNIX_TMP_CONTINUING_PROMPT");
-        if (!v) { return 0.0; }
-        double f = 0.0;
-        if (!parse_double(*v, f) || !(f > 0.0 && f <= 1.0)) {
-            malformed("INFERNIX_TMP_CONTINUING_PROMPT", *v, "a fraction in (0, 1]");
-        }
-        return f;
-    }();
+    static const double fraction = read_continuing_prompt();
     return fraction;
 }
 
@@ -281,6 +285,7 @@ std::string describe(Scope scope) {
     if ((static_cast<unsigned>(scope) & static_cast<unsigned>(Scope::Qwen3_5)) != 0) {
         (void)gw_shape();
     }
+    (void)continuing_prompt();
     std::string out;
     for (std::size_t i = 0; i < kCount; ++i) {
         if ((static_cast<unsigned>(kSwitches[i].scope) & static_cast<unsigned>(scope)) == 0) { continue; }
