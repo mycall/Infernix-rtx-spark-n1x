@@ -857,15 +857,7 @@ _QWEN4_GDN_QKVZ_TARGETS = (
 )
 
 
-def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
-    """Qwen4-35B-A3B FastQ-RHT16: ``qwen4_35b_a3b_nvfp4`` base (NVFP4 routed experts, bit-exact vision,
-    Q8/Q4 MTP drafter, ``expert_a4_activations: optional``) with FastQ-RHT16 dense quantization:
-    ``text/output_head``, HC mixers, and QSA projections in ``q8_g32_fp16`` (``grouped_mse``, ``A16Only``);
-    ``/gdn/output`` and ``/moe/shared/{gate,up,down}`` in ``nvfp4`` (``nvfp4_mse``, ``A16Only``);
-    ``/gdn/{query,key,value,z}`` in ``nvfp4`` on middle layers (12..27 of 40) and
-    ``block_scale_k16_m128x4_rht16_v1`` (``nvfp4_rht16_mse``, ``A16Only``) on outer layers."""
-
-    qwen4_35b_a3b_nvfp4(model, recipe, sources)
+def _apply_qwen4_35b_fastq_rht16_dense(model, recipe):
     for name, parameter in model.parameters.items():
         if not name.startswith("text/"):
             continue
@@ -914,6 +906,44 @@ def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
                     source=parameter.source,
                     activation_policy="A16Only",
                 )
+
+
+def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
+    """Qwen4-35B-A3B FastQ-RHT16: ``qwen4_35b_a3b_nvfp4`` base (NVFP4 routed experts, bit-exact vision,
+    Q8/Q4 MTP drafter, ``expert_a4_activations: optional``) with FastQ-RHT16 dense quantization:
+    ``text/output_head``, HC mixers, and QSA projections in ``q8_g32_fp16`` (``grouped_mse``, ``A16Only``);
+    ``/gdn/output`` and ``/moe/shared/{gate,up,down}`` in ``nvfp4`` (``nvfp4_mse``, ``A16Only``);
+    ``/gdn/{query,key,value,z}`` in ``nvfp4`` on middle layers (12..27 of 40) and
+    ``block_scale_k16_m128x4_rht16_v1`` (``nvfp4_rht16_mse``, ``A16Only``) on outer layers."""
+
+    qwen4_35b_a3b_nvfp4(model, recipe, sources)
+    _apply_qwen4_35b_fastq_rht16_dense(model, recipe)
+
+
+def qwen4_35b_a3b_nvfp4a16_fastq_rht16(model, recipe, sources):
+    """Qwen4-35B-A3B FastQ-RHT16 from a weight-only compressed-tensors NVFP4 checkpoint (W4A16
+    routed experts in ``nvfp4_expert_rg16_v1``, bit-exact vision, Q8/Q4 MTP drafter, FastQ-RHT16
+    dense quantization, FP8 per-tensor n-gram volume)."""
+
+    from .expert_banks import import_expert_bank, weight_only_bank
+
+    if model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
+        raise ValueError("this official recipe requires Qwen4Exp mathematics")
+    banks = [name for name in model.parameters if name.startswith("text/layers/") and name.endswith("/moe/experts")]
+    if not banks or not all(weight_only_bank(model.parameters[name].source) for name in banks):
+        raise ValueError("this recipe imports weight-only compressed-tensors NVFP4 experts (W4A16 banks)")
+    for name in banks:
+        parameter = model.parameters[name]
+        recipe.assign(
+            name,
+            format="nvfp4_mul",
+            layout="nvfp4_expert_rg16_v1",
+            method=import_expert_bank,
+            activation_policy="A16Only",
+        )
+        recipe.group(name, shape=parameter.shape)
+    _flash_next_drafter(model, recipe)
+    _apply_qwen4_35b_fastq_rht16_dense(model, recipe)
 
 
 def qwen4_35b_a3b_dense8(model, recipe, sources):
@@ -1048,6 +1078,7 @@ RECIPES = {
     "qwen4_35b_a3b_dense8": qwen4_35b_a3b_dense8,
     "qwen4_35b_a3b_mxfp6_e3m2": qwen4_35b_a3b_mxfp6_e3m2,
     "qwen4_35b_a3b_mxfp6_e2m3": qwen4_35b_a3b_mxfp6_e2m3,
+    "qwen4_35b_a3b_nvfp4a16_fastq_rht16": qwen4_35b_a3b_nvfp4a16_fastq_rht16,
     "qwen3_8_flash_next_nvfp4_bitexact": qwen3_8_flash_next_nvfp4_bitexact,
     "qwen3_8_flash_next_nvfp4_dense8": qwen3_8_flash_next_nvfp4_dense8,
     "qwen3_8_flash_next_nvfp4_orcarouter": qwen3_8_flash_next_nvfp4_orcarouter,

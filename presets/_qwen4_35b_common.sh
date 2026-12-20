@@ -18,14 +18,28 @@ RECIPE="${REPO_ROOT}/recipes/${_recipe}.toml"
 # INFERNIX_EXPERTS_ON_GPU=0 in the caller's environment cannot silently select host offload.
 export INFERNIX_EXPERTS_ON_GPU=1
 
-# The repository's default draft-expert pruning on GB10. The exact recipe pins it to 0: the prune is a
-# fast path and that route must not take it.
+# The repository's default GB10 decode + prefill optimizations. The exact recipe pins them off:
+# fast paths and 1-term A4 prefill must not alter the deterministic reference route.
 if [[ "${_recipe}" == "qwen4-35b-a3b-exact" ]]; then
     INFERNIX_DRAFT_EXPERT_PRUNE="${INFERNIX_DRAFT_EXPERT_PRUNE:-0.0}"
+    INFERNIX_ADAPTIVE_GAMMA="${INFERNIX_ADAPTIVE_GAMMA:-0}"
+    INFERNIX_TIERED_LM_HEAD="${INFERNIX_TIERED_LM_HEAD:-0}"
+    INFERNIX_PREFILL_MOE_A4_TERMS="${INFERNIX_PREFILL_MOE_A4_TERMS:-2}"
+    INFERNIX_PREFILL_NVFP4_A4_TERMS="${INFERNIX_PREFILL_NVFP4_A4_TERMS:-2}"
 else
     INFERNIX_DRAFT_EXPERT_PRUNE="${INFERNIX_DRAFT_EXPERT_PRUNE:-0.10}"
+    INFERNIX_ADAPTIVE_GAMMA="${INFERNIX_ADAPTIVE_GAMMA:-1}"
+    INFERNIX_TIERED_LM_HEAD="${INFERNIX_TIERED_LM_HEAD:-1}"
+    INFERNIX_TMP_SCREENED_VERIFY="${INFERNIX_TMP_SCREENED_VERIFY:-0}"
+    INFERNIX_PREFILL_MOE_A4_TERMS="${INFERNIX_PREFILL_MOE_A4_TERMS:-1}"
+    INFERNIX_PREFILL_NVFP4_A4_TERMS="${INFERNIX_PREFILL_NVFP4_A4_TERMS:-1}"
+    export INFERNIX_TMP_SCREENED_VERIFY
 fi
 export INFERNIX_DRAFT_EXPERT_PRUNE
+export INFERNIX_ADAPTIVE_GAMMA
+export INFERNIX_TIERED_LM_HEAD
+export INFERNIX_PREFILL_MOE_A4_TERMS
+export INFERNIX_PREFILL_NVFP4_A4_TERMS
 EXPERT_TAIL_SKIP="${EXPERT_TAIL_SKIP:-0}"
 
 if [[ ! -x "${BINARY}" ]]; then
@@ -50,6 +64,14 @@ if [[ ! -f "${RECIPE}" ]]; then
     echo "presets: missing recipe ${RECIPE}" >&2
     exit 1
 fi
+if [[ "${_recipe}" != "qwen4-35b-a3b-exact" ]]; then
+    _draft_default="${MODELS_DIR}/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix"
+    if grep -q 'DFlash2-IncoAI-Infernix.infernix' "${RECIPE}" && [[ ! -f "${_draft_default}" ]]; then
+        echo "presets: missing DFlash2-IncoAI drafter ${_draft_default}" >&2
+        echo "presets: hf download agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix --local-dir \"${MODELS_DIR}/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix\"" >&2
+        exit 1
+    fi
+fi
 
 # The recipes name repository-relative files (when a recipe sets a chat template): resolve them from the
 # repository root. Qwen4's recipes use the template bundled in the artifact, so they set none.
@@ -59,6 +81,9 @@ args=()
 if [[ -n "${HOST:-}" ]]; then args+=(--host "${HOST}"); fi
 if [[ -n "${PORT:-}" ]]; then args+=(--port "${PORT}"); fi
 if [[ "${EXPERT_TAIL_SKIP}" != "0" ]]; then args+=(--expert-tail-skip "${EXPERT_TAIL_SKIP}"); fi
+if [[ "${_recipe}" != "qwen4-35b-a3b-exact" && "${INFERNIX_TIERED_LM_HEAD}" != "0" ]]; then
+    args+=(--fast-path screened-lm-head)
+fi
 
 exec "${BINARY}" "${MODEL}" \
     --ngram-volume "${NGRAM}" \

@@ -26,6 +26,7 @@
 #include "models/qwen4_exp/execution/dflash2.h"
 #include "models/qwen4_exp/execution/forward.h"
 #include "runtime/speculative/draft_length.h"
+#include "runtime/speculative/gamma_downshift.h"
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/frontend/ngram_hash.h"
 #include "models/qwen4_exp/expert_offload.h"
@@ -595,6 +596,7 @@ struct ResumeStateImpl {
     std::uint64_t mtp_policy_rounds = 0;
     MtpCumulative mtp_cumulative;
     runtime::speculative::DraftCalibration dflash_calibration; // DFlash2: acceptance by selector-probability decile
+    runtime::speculative::GammaDownshift gamma_downshift;      // hysteresis verify-width downshift (opt-in)
     std::array<double, 8> ngram_accept{}; // the n-gram copies' acceptance per confidence bucket (0..7)
     std::vector<ConstrainedDraw> constraint_trace;
     ExpertResidency::Stats cache_at_admission;
@@ -678,6 +680,8 @@ public:
         // DFlash2 (--draft-tokens auto): a draft's acceptance (given the earlier ones') by its
         // selector probability's decile.
         runtime::speculative::DraftCalibration dflash_calibration;
+        // Hysteresis verify-width downshift for fixed-width single-sequence DFlash2.
+        runtime::speculative::GammaDownshift gamma_downshift;
         // Conditional acceptance of an n-gram copy position by multi-feature confidence bucket
         // (0..6 standalone SAM length/occurrences/recency, 7 neural-stitched SAM).
         std::array<double, 8> ngram_accept{};
@@ -703,9 +707,9 @@ public:
                                         std::to_string(c.context_ceiling()) +
                                         " positions of the model (native positions x the YaRN factor)");
         }
-        if (o.ngram_draft_tokens > 31 ||
+        if (o.ngram_draft_tokens > 63 ||
             (o.ngram_draft_tokens > 0 && (o.ngram_min_match < 4 || o.ngram_min_match > 64))) {
-            throw std::invalid_argument("Qwen4Exp: n-gram drafts must be 0..31 with a minimum match of 4..64");
+            throw std::invalid_argument("Qwen4Exp: n-gram drafts must be 0..63 with a minimum match of 4..64");
         }
         if (config.mtp && (o.mtp_draft_tokens == 0 || o.mtp_draft_tokens > 7)) {
             throw std::invalid_argument("Qwen4Exp: MTP needs 1..7 draft tokens");
@@ -1220,7 +1224,7 @@ public:
         r_             = dim(c_.qsa.compress_ratio);
         draft_min_logprob_ = options_.draft_min_p > 0.0 ? std::log(options_.draft_min_p)
                                                         : -std::numeric_limits<double>::infinity();
-        dflash2_rows_ = static_cast<std::int32_t>(temporary_switches::integer("INFERNIX_TMP_DFLASH2_ROWS", 4, 2, 8));
+        dflash2_rows_ = static_cast<std::int32_t>(temporary_switches::integer("INFERNIX_TMP_DFLASH2_ROWS", 8, 2, 8));
         // TEMPORARY (INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0): the A/B arm that keeps the approximate screened head
         // on the reasoning -> content boundary (the behaviour before 2026-12-04).
         screened_turn_boundary_ =
@@ -1241,8 +1245,9 @@ public:
         dflash_process_calibration_.reset();
         dflash_sampled_process_calibration_.reset_sampled();
         screened_head_ = options_.screened_lm_head;
-        if (screened_head_ && !parameters_.output_head_screen) {
-            throw std::logic_error("Qwen4Exp: screened-lm-head needs the LM head's bound screen");
+        if (screened_head_ && !parameters_.output_head_screen &&
+            !(parameters_.output_head_tiered && parameters_.output_head_tiered->valid())) {
+            throw std::logic_error("Qwen4Exp: screened-lm-head needs the LM head's bound screen or tiered index");
         }
         if (options_.ngram_draft_tokens > 0 && max_width_ > 1 &&
             !options_.gumbel_sampling && options_.pair_speculation && !c_.lossless) {
@@ -1533,7 +1538,8 @@ public:
         // Screened-head diagnostics and optional exact-head audit buffer (allocated before
         // size_expert_frames so the VRAM budget accounts for the audit buffer on offloaded runs).
         screened_head_audit_ = temporary_switches::flag("INFERNIX_TMP_SCREENED_HEAD_AUDIT");
-        if (parameters_.draft_head.screen.has_value() || parameters_.output_head_screen.has_value()) {
+        if (parameters_.draft_head.screen.has_value() || parameters_.output_head_screen.has_value() ||
+            parameters_.output_head_tiered.has_value()) {
             screened_counters_ = DeviceBuffer(2 * sizeof(ops::ScreenedHeadCounters));
             screened_counters_.fill(0);
             CUDA_CHECK(cudaEventCreateWithFlags(&screened_stats_ready_, cudaEventDisableTiming));
@@ -1544,7 +1550,7 @@ public:
                 if (parameters_.draft_head.screen.has_value() && parameters_.draft_head.rows.has_value()) {
                     max_rows = std::max(max_rows, parameters_.draft_head.rows->weight.n);
                 }
-                if (parameters_.output_head_screen.has_value()) {
+                if (parameters_.output_head_screen.has_value() || parameters_.output_head_tiered.has_value()) {
                     max_rows = std::max(max_rows, dim(c_.vocab_size));
                 }
                 if (max_rows > 0) {
@@ -2242,6 +2248,7 @@ public:
         lane.dflash_calibration = (sampled_dflash_drafts_ && lane.sampling.temperature > 0.0F)
                                       ? dflash_sampled_process_calibration_
                                       : dflash_process_calibration_;
+        lane.gamma_downshift.reset(runtime::speculative::GammaDownshiftConfig::for_block8());
         lane.mtp_cumulative.reset((sampled_drafts_ && lane.sampling.temperature > 0.0F) ? kMtpSampledCumulativeBase
                                                                                        : kMtpCumulativeBase);
         if (lane.sampling.temperature > 0.0F) {
@@ -2338,6 +2345,7 @@ public:
         r.mtp_policy_rounds       = lane.mtp_policy_rounds;
         r.mtp_cumulative          = lane.mtp_cumulative;
         r.dflash_calibration      = lane.dflash_calibration;
+        r.gamma_downshift         = lane.gamma_downshift;
         r.ngram_accept            = lane.ngram_accept;
         r.constraint_trace        = lane.constraint_trace;
         r.cache_at_admission      = lane.cache_at_admission;
@@ -2358,6 +2366,7 @@ public:
         lane.mtp_policy_rounds       = r.mtp_policy_rounds;
         lane.mtp_cumulative          = r.mtp_cumulative;
         lane.dflash_calibration      = r.dflash_calibration;
+        lane.gamma_downshift         = r.gamma_downshift;
         lane.ngram_accept            = r.ngram_accept;
         lane.constraint_trace        = r.constraint_trace;
         lane.cache_at_admission      = r.cache_at_admission;
@@ -3337,7 +3346,11 @@ public:
                 // below --spec-min-p, and with --draft-tokens auto only the calibrated length of them
                 // (draft_length.h). The proposal staged only column 0's n-gram rows.
                 if (batch == 1 && !from_ngram_[0] && extents[0] > 0) {
-                    if (options_.auto_draft_length) { extents[0] = dflash2_auto_length(lanes_[lanes[0]], extents[0]); }
+                    if (options_.auto_draft_length) {
+                        extents[0] = dflash2_auto_length(lanes_[lanes[0]], extents[0]);
+                    } else if (kAdaptiveGamma) {
+                        extents[0] = lanes_[lanes[0]].gamma_downshift.effective_width(extents[0]);
+                    }
                 } else if (batch >= 2 && options_.auto_draft_length) {
                     // A multi-row DFlash2 round verifies one width across its drafter rows, chosen from
                     // all rows' drafts (dflash2_pair_width); its drafter rows keep at most that many.
@@ -5278,8 +5291,27 @@ private:
                 tier_losses_at_span_ = tier_losses();
             }
             wide.emplace(*this, batch * width);
-            forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed,
-                         /*decode_round=*/false, screened);
+            const bool fixed_wide_workspace =
+                !wide_active_ || (options_.device_experts && wide_fallback_.p != nullptr &&
+                                  !work_lease_.valid() && !stream_lease_.valid());
+            const bool can_graph_prefill =
+                options_.use_cuda_graph && options_.device_experts && !c_.lossless && !options_.causal_scoring &&
+                !scoring_ && fixed_wide_workspace && !walk_.active && !streamed &&
+                batch == 1 && host_lanes_[0] == 0 && width == chunk_ &&
+                (width == 1024 || width == 2048 || width == 4096) &&
+                chunk == nullptr && vision == nullptr && gate == nullptr &&
+                next_waits_[0].empty() && next_waits_[1].empty() && (logit_columns == 0 || logit_columns == 1);
+            if (can_graph_prefill) {
+                const std::size_t w_idx = width == 1024 ? 0U : (width == 2048 ? 1U : 2U);
+                const std::size_t slot_idx = logit_columns == 0 ? 0U : (screened ? 2U : 1U);
+                replay_prefill_graph(prefill_graphs_[w_idx][slot_idx], [&] {
+                    forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed,
+                                 /*decode_round=*/false, screened);
+                });
+            } else {
+                forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed,
+                             /*decode_round=*/false, screened);
+            }
             if (dflash2_) { dflash2_call_context(batch, width); }
         } catch (...) {
             // A failed call (an unreadable record, the wide workspace's allocation, say) still returns the
@@ -5849,15 +5881,18 @@ private:
             }
             if (!work_lease_.valid() && wide_fallback_.p == nullptr) {
                 const std::size_t lend = std::max(need, pending_wide_bytes(columns));
-                if (residency_->frames() > 0 && lend + residency_->lend_pitch() <= residency_->lendable_bytes()) {
+                if (!options_.device_experts && residency_->frames() > 0 &&
+                    lend + residency_->lend_pitch() <= residency_->lendable_bytes()) {
                     const cudaStream_t writers[] = {device_.stream};
                     work_lease_ = residency_->lend(lend, device_.stream, writers);
                 } else {
-                    diagnostic("the prefill workspace could not be lent from the expert cache; " +
-                                   std::to_string(wide_work_ >> 20) + " MiB are allocated for the prompt",
-                               DiagnosticLevel::Warning);
-                    // The cache shrank under VRAM pressure: a failed allocation fails this prompt's
-                    // requests, not the Engine.
+                    if (!options_.device_experts) {
+                        diagnostic("the prefill workspace could not be lent from the expert cache; " +
+                                       std::to_string(wide_work_ >> 20) + " MiB are allocated for the prompt",
+                                   DiagnosticLevel::Warning);
+                    }
+                    // The cache shrank under VRAM pressure (or experts stay resident on device): a failed
+                    // allocation fails this prompt's requests, not the Engine.
                     try {
                         wide_fallback_ = DeviceBuffer(wide_work_);
                     } catch (const std::exception& error) {
@@ -5887,7 +5922,7 @@ private:
     void return_wide_work() {
         if (work_lease_.valid()) { residency_->give_back(work_lease_, device_.stream); }
         work_lease_ = {};
-        if (wide_fallback_.p != nullptr) {
+        if (!options_.device_experts && wide_fallback_.p != nullptr) {
             device_.synchronize();
             wide_fallback_ = DeviceBuffer{};
         }
@@ -6013,7 +6048,8 @@ private:
         // the chat template's reasoning close (the reasoning -> content/tool-call boundary) — where a missed row
         // showed up as a whitespace run (2026-12-04). TEMPORARY (INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0): the old
         // behaviour, for the A/B.
-        if (screened_turn_boundary_) {
+        const bool tiered_exact = parameters_.output_head_tiered && parameters_.output_head_tiered->valid();
+        if (!tiered_exact && screened_turn_boundary_) {
             for (const std::uint32_t lane : lanes) {
                 const Lane& row = lanes_[lane];
                 const std::int32_t previous = row.history.empty() ? -1 : row.history.back();
@@ -6023,9 +6059,9 @@ private:
                 }
             }
         }
-        // A verification round commits draft tokens: the screen's approximate logits can accept a draft the exact
-        // head would reject (the true top row outside the screen's candidate rows), so drafts are verified by the
-        // exact head. Plain decode (one column) keeps the screen.
+        // A verification round commits draft tokens: the approximate 2-bit screen's logits can accept a
+        // draft the exact head would reject, and multi-column speculative verification is faster through
+        // the exact single-pass Q8 LM head than the multi-pass tiered screen.
         if (screened_verify_exact_ && columns > 1) { return false; }
         constexpr std::int32_t kMaxRescored = ops::ScreenedHeadPolicy{}.rescored;
         for (std::size_t b = 0; b < lanes.size(); ++b) {
@@ -6169,6 +6205,23 @@ private:
         prepare_graph(graph, [&] { graph.definition.capture(s, body); });
     }
 
+    void replay_prefill_graph(DecodeGraph& graph, const std::function<void()>& body) {
+        const cudaStream_t s = device_.stream;
+        if (!options_.use_cuda_graph) {
+            body();
+            return;
+        }
+        if (graph.executable.ready()) {
+            if (!graph_set_.capturing) {
+                reset_l2_persist_for_prefill();
+                graph.executable.launch(s);
+            }
+            return;
+        }
+        reset_l2_persist_for_prefill();
+        prepare_graph(graph, [&] { graph.definition.capture(s, body); }, /*enable_decode_l2=*/false);
+    }
+
     // replay for a chain of `steps` bodies whose body j > 0 runs only while the gate after body
     // j - 1 passes (DecodeGraphDefinition::capture_gated_chain).
     void replay_gated(DecodeGraph& graph, std::int32_t steps, const std::function<void(std::int32_t)>& body,
@@ -6194,7 +6247,7 @@ private:
     // A graph's capture (`capture` records its body on the device stream) and instantiation, then its first
     // launch; while capture_graph_set captures the startup set, its upload instead (nothing runs: a graph
     // reads its inputs by address when it is launched).
-    void prepare_graph(DecodeGraph& graph, const std::function<void()>& capture) {
+    void prepare_graph(DecodeGraph& graph, const std::function<void()>& capture, bool enable_decode_l2 = true) {
         const cudaStream_t s = device_.stream;
         // A first-use capture's host latency must not enter the online draft-length cost fit.
         last_round_verify_k_   = -1;
@@ -6205,7 +6258,7 @@ private:
             throw std::logic_error("Qwen4Exp: a graph capture inside a wide call or with pending layer waits");
         }
         const std::size_t free_before = trace_ ? trace_free() : 0;
-        if (graph_set_.capturing) {
+        if (graph_set_.capturing || !enable_decode_l2) {
             capture();
         } else {
             const DecodeL2PersistGuard l2_guard(*this);
@@ -6217,7 +6270,7 @@ private:
             ++graph_set_.captured;
         } else {
             graph.executable.launch(s);
-            if (graph_set_.at_startup) {
+            if (enable_decode_l2 && graph_set_.at_startup) {
                 diagnostic("CUDA graph " + graph_label(graph) +
                                " captured at its first use: the startup capture did not "
                                "include its shape",
@@ -6549,7 +6602,7 @@ private:
         const std::int32_t model_limit =
             std::min(dim(c_.context_ceiling()), static_cast<std::int32_t>(options_.max_context));
         if (options_.univer_trees && batch == 1 && !c_.lossless && !any_constrained &&
-            (sampled_preview || (mtp_ && !dflash_round_))) {
+            (sampled_preview || dflash_round_ || (mtp_ && !dflash_round_))) {
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
             for (std::int32_t b = 0; b < batch; ++b) {
                 const Lane& lane = lanes_[lanes[b]];
@@ -6613,8 +6666,31 @@ private:
                         continue;
                     }
                 }
-                if (!sampled_preview || !row_sampled) { continue; }
+                if (!row_sampled) {
+                    if (dflash_round_ && sampled_dflash_drafts_ && !from_ngram_[b]) {
+                        const std::size_t off = static_cast<std::size_t>(b) * dflash_k_ * C;
+                        const std::int32_t* greedy_cands = dflash_host(dflash_io_.candidates + off);
+                        const std::int32_t avail_lite = std::min(avail_sides, kMaxLiteTreeSides);
+                        const auto dec = choose_greedy_lite_tree(
+                            drafts_[b], std::span<const std::int32_t>(greedy_cands, static_cast<std::size_t>(n) * C), C,
+                            std::span<const float>(dflash_confidence_[b].data(), static_cast<std::size_t>(n)),
+                            positions[b], r_, avail_lite);
+                        if (dec.count > 0) {
+                            row_is_tree_[b]     = true;
+                            tree_side_count_[b] = dec.count;
+                            for (std::int32_t k = 0; k < dec.count; ++k) {
+                                tree_side_tokens_[b][static_cast<std::size_t>(k)] =
+                                    dec.side_tokens[static_cast<std::size_t>(k)];
+                                tree_side_parents_[b][static_cast<std::size_t>(k)] =
+                                    dec.side_parents[static_cast<std::size_t>(k)];
+                            }
+                            width = std::max(width, n + 1 + dec.count);
+                        }
+                    }
+                    continue;
+                }
                 const std::int32_t avail_root_fork = std::min(avail_sides, kMaxRootForkSides);
+                if (!sampled_preview) { continue; }
                 if (from_ngram_[b]) {
                     if ((r_ <= 1 || (positions[b] % r_) != (r_ - 2)) &&
                         ngram_alt_token_[b] >= 0 && ngram_alt_token_[b] != drafts_[b][0]) {
@@ -6626,6 +6702,26 @@ private:
                     continue;
                 }
                 if (cands == nullptr || qs == nullptr) { continue; }
+                if (dflash_sampled_preview) {
+                    const std::int32_t avail_lite = std::min(avail_sides, kMaxLiteTreeSides);
+                    const auto dec = choose_sampled_lite_tree(
+                        drafts_[b], std::span<const std::int32_t>(cands, static_cast<std::size_t>(n) * C),
+                        std::span<const float>(qs, static_cast<std::size_t>(n) * C), C, lane.mtp_accept,
+                        positions[b], r_, lane.sampling.seed, dim(c_.moe.experts), dim(c_.moe.top_k),
+                        dense_equiv_experts(lane.state_tokens), avail_lite);
+                    if (dec.count > 0) {
+                        row_is_tree_[b]     = true;
+                        tree_side_count_[b] = dec.count;
+                        for (std::int32_t k = 0; k < dec.count; ++k) {
+                            tree_side_tokens_[b][static_cast<std::size_t>(k)] =
+                                dec.side_tokens[static_cast<std::size_t>(k)];
+                            tree_side_parents_[b][static_cast<std::size_t>(k)] =
+                                dec.side_parents[static_cast<std::size_t>(k)];
+                        }
+                        width = std::max(width, n + 1 + dec.count);
+                    }
+                    continue;
+                }
                 const auto dec = choose_root_fork_sides(
                     drafts_[b][0], std::span<const std::int32_t>(cands, C), std::span<const float>(qs, C),
                     positions[b], r_, lane.sampling.seed, avail_root_fork);
@@ -6707,6 +6803,11 @@ private:
                 auto* tree_rows_host = reinterpret_cast<ops::SpeculativeTreeRow*>(spec_host(spec_layout_.tree_rows));
                 if (row_is_dual_chain_[b]) {
                     build_dual_chain_tree_row(tree_rows_host[b], n, row_is_tree_[b] ? tree_side_count_[b] : 0);
+                } else if (dflash_round_ && !from_ngram_[b] && row_is_tree_[b]) {
+                    const std::int32_t sides = tree_side_count_[b];
+                    build_lite_tree_row(tree_rows_host[b], n,
+                                        std::span<const std::int32_t>(tree_side_parents_[b].data(),
+                                                                      static_cast<std::size_t>(sides)));
                 } else {
                     build_root_fork_tree_row(tree_rows_host[b], n, row_is_tree_[b] ? tree_side_count_[b] : 0);
                 }
@@ -6873,8 +6974,9 @@ private:
         // A sampled row's DFlash2 drafts were drawn from the selector's laws: such a round verifies
         // by sparse rejection sampling with them (greedy rows' laws are one-hot, n-gram rows' copies
         // one-hot too). A round of greedy rows drafted deterministically and takes the greedy Op.
-        bool dflash_sampled = false;
-        if (std::exchange(dflash_round_, false)) {
+        const bool was_dflash = std::exchange(dflash_round_, false);
+        bool dflash_sampled   = false;
+        if (was_dflash) {
             for (std::int32_t b = 0; b < batch; ++b) {
                 dflash_sampled = dflash_sampled || (sampled_dflash_drafts_ && lanes_[lanes[b]].sampling.temperature > 0.0F);
             }
@@ -6884,7 +6986,7 @@ private:
         if (tree_round) {
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
             Tensor candidates, q;
-            if (dflash_sampled) {
+            if (was_dflash) {
                 const auto [at_candidates, at_q] = dflash2_verify_planes(batch, K, true);
                 candidates                       = Tensor(dflash_device(at_candidates), DType::I32, {C, K, batch});
                 q                                = Tensor(dflash_device(at_q), DType::FP32, {C, K, batch});
@@ -7105,7 +7207,8 @@ private:
                     stats.tree_side_accepted_tokens += static_cast<std::uint64_t>(A - accepted_branch + 1);
                 }
             }
-            const std::uint64_t chain_A = accepted_branch > 0 ? 0ULL : static_cast<std::uint64_t>(A);
+            const std::uint64_t chain_A =
+                accepted_branch > 0 ? static_cast<std::uint64_t>(accepted_branch - 1) : static_cast<std::uint64_t>(A);
             if (!from_ngram_[b]) {
                 const std::uint64_t nn =
                     stitched_ngram_[b] ? static_cast<std::uint64_t>(neural_draft_count_[b]) : n;
@@ -7132,6 +7235,9 @@ private:
                     const auto verified = static_cast<std::uint32_t>(nn);
                     const auto taken    = static_cast<std::uint32_t>(neural_A);
                     lane.dflash_calibration.observe(confidences, verified, taken, kAcceptanceWeight);
+                    if (kAdaptiveGamma && !options_.auto_draft_length && lanes.size() == 1) {
+                        lane.gamma_downshift.observe(verified, taken);
+                    }
                     const bool row_dflash_sampled =
                         sampled_dflash_drafts_ && lane.sampling.temperature > 0.0F;
                     (row_dflash_sampled ? dflash_sampled_process_calibration_ : dflash_process_calibration_)
@@ -7864,16 +7970,12 @@ private:
             ext_tail.resize(hist_keep + drafts_[b].size());
             std::copy(lane.history.end() - static_cast<std::ptrdiff_t>(hist_keep), lane.history.end(), ext_tail.begin());
             std::copy(drafts_[b].begin(), drafts_[b].end(), ext_tail.begin() + static_cast<std::ptrdiff_t>(hist_keep));
-            const std::uint32_t stitch_min = std::min<std::uint32_t>(options_.ngram_min_match, 5U);
+            const std::uint32_t stitch_min = options_.ngram_min_match;
             auto match                     = lane.proposer->propose(ext_tail, max_stitch, stitch_min);
             if (cross_request_proposer_ && match.tokens.empty()) {
-                const std::uint32_t cross_stitch_min = std::max<std::uint32_t>(stitch_min, 6U);
-                match = cross_request_proposer_->propose(ext_tail, max_stitch, cross_stitch_min);
+                match = cross_request_proposer_->propose(ext_tail, max_stitch, stitch_min);
             }
             if (match.tokens.empty()) { continue; }
-            if (!(match.matched >= 8U || (match.matched >= 6U && (match.occurrences >= 2U || match.distance <= 2048U)))) {
-                continue;
-            }
             const std::int32_t prefix_len = extents[b];
             double prefix_reach = 1.0, prefix_exp_tok = 1.0;
             if (is_dflash2) {
@@ -9350,6 +9452,7 @@ private:
     std::vector<DecodeGraph> screened_verify_graphs_, screened_verify_tail_graphs_;
     std::vector<DecodeGraph> tree_verify_graphs_, tree_verify_tail_graphs_;
     std::vector<DecodeGraph> screened_tree_verify_graphs_, screened_tree_verify_tail_graphs_;
+    std::array<std::array<DecodeGraph, 3>, 3> prefill_graphs_; // [1024,2048,4096][0:mid, 1:last, 2:screened]
     // The startup capture (capture_graph_set, candidates §23 NU-04):
     // whether it is capturing now (graphs upload instead of launching), whether it ran (a later capture is
     // reported), how many graphs it captured and the device memory they took.
@@ -9437,6 +9540,7 @@ private:
     // 0.25 / 0.40 / 0.50 against 0.31 after a 16K prompt 0.981 / 0.984 / 0.991 / 0.974 / 0.954x, at short context
     // 0.973 / 0.989 / 1.002 / 0.990 / 0.963x, on the struct fixture 0.982 / 0.988 / 0.993 / 1.016 / 1.019x.
     static inline const double kDFlashDraftCost = policy_double("INFERNIX_DFLASH_DRAFT_COST", 0.15);
+    static inline const bool kAdaptiveGamma     = temporary_switches::integer("INFERNIX_ADAPTIVE_GAMMA", 0, 0, 1) != 0;
     static constexpr double kDFlashProposalCost = 0.1;
     // The online draft cost (width_cost): sample decay (about 50 rounds), the rounds and the share of
     // K's variance (of the mean square) it needs, its ceiling, and the cycle that counts as a gap.
@@ -9487,7 +9591,7 @@ private:
     // TEMPORARY (INFERNIX_TMP_DFLASH2_ROWS=<n>, 4 by default), until its A/B: dflash2-pairs' rounds for up to n
     // rows (DFlash2 at C = 2: +28 % decode; with shared calibrated width up to kMultiRowMaxDrafts at C = 3..4,
     // multi-row rounds verify one DFlash2 proposal across all active rows instead of falling back to W = 1).
-    std::int32_t dflash2_rows_ = 4;
+    std::int32_t dflash2_rows_ = 8;
     // The screened head stays off the first token after the reasoning close (and a request's first):
     // INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0 turns the rule off (A/B).
     bool screened_turn_boundary_ = true;
@@ -9729,6 +9833,7 @@ private:
     std::array<bool, kMaximumConcurrency> row_is_dual_chain_{};
     std::array<std::int32_t, kMaximumConcurrency> tree_side_count_{};
     std::array<std::array<std::int32_t, kMaxDualChainSideLen>, kMaximumConcurrency> tree_side_tokens_{};
+    std::array<std::array<std::int32_t, kMaxDualChainSideLen>, kMaximumConcurrency> tree_side_parents_{};
     std::array<std::int32_t, kMaximumConcurrency> ngram_alt_token_{};
     std::array<float, kMaximumConcurrency> ngram_alt_q0_{};
     std::array<bool, kMaximumConcurrency> ngram_proposal_structural_{};

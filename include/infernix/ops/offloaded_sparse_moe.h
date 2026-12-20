@@ -364,6 +364,10 @@ struct MoeExpertSource {
     float* routing_weights           = nullptr; // device FP32 [k, T], indexed by entry = t * k + slot; mutated in place (pruned/skipped entries zeroed)
     // Use native sm_121a NVFP4 OMMA kernels for narrow/medium (1..8 column) W4A4 jobs instead of DP4A.
     bool omma_narrow = false;
+    // Optional fused weighted scatter-accumulate buffer (BF16 [H, T]) for device-resident W4A4
+    // prefill: when non-null alongside routing_weights, narrow and wide Down kernels atomicAdd
+    // weighted expert outputs directly into [H, T] (L2-resident on GB10) instead of materializing [H, k*T] BF16.
+    void* fused_combine_bf16 = nullptr;
 };
 
 /// Workspace of one moe_experts call of `columns` (T) columns and `entries` (k*T) routed entries
@@ -430,6 +434,7 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
                         std::int32_t stream_mean_first_column = 0,
                         const Tensor* next_norm_weight = nullptr,
                         Tensor* next_norm_out = nullptr,
-                        float next_norm_eps = 0.0F);
+                        float next_norm_eps = 0.0F,
+                        Tensor* residual_fp8_scale = nullptr);
 
 } // namespace infernix::ops

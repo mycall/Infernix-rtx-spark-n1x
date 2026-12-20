@@ -1,5 +1,7 @@
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_a4_tma.cuh"
+
+#include <cstdlib>
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
 #include "ops/linear/nvfp4/nvfp4_format.h"
@@ -106,8 +108,8 @@ const Nvfp4LinearShape kNvfp4N12288K2048{
     launch_a16,
     nullptr,
     uses_a4,
-    launch_nvfp4_a4_pair,
-    65,
+    launch_nvfp4_a4_pair_r64,
+    52,
     nvfp4_linear_a16_gemv_rht16<Geometry, Gemv>};
 
 void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
@@ -116,8 +118,25 @@ void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tens
     const LinearBf16SegmentedOutput<8192, 4096> output{
         {static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)}};
     if ((allows_a4_residual(policy) || has_route(routes, LinearRoutes::Nvfp4A4Pair)) &&
-        x.ne[1] >= 65 && workspace != nullptr) {
+        x.ne[1] >= 52 && workspace != nullptr) {
         auto scope = workspace->scope();
+        static const bool single_term_prefill = [] {
+            const char* env = std::getenv("INFERNIX_PREFILL_NVFP4_A4_TERMS");
+            return env != nullptr && env[0] == '1' && env[1] == '\0';
+        }();
+        if (single_term_prefill && x.ne[1] >= 256) {
+            const auto scratch = allocate_nvfp4_a4_workspace(*workspace, x.ne[1], weight.k, 1, true);
+            launch_nvfp4_a4_quantize(x, weight, scratch, Nvfp4ScaleLayout::Tiled128, stream);
+            const auto operands =
+                nvfp4_a4_operands(weight, scratch, x.ne[1], Nvfp4ScaleLayout::Tiled128);
+            using TmaSchedSingle128 = Nvfp4ScheduleInstance<
+                Nvfp4A4TmaMmaSchedule<128, 4, 1, kNvfp4A4TmaWeightCodeL2_128B, 1, 128>,
+                Geometry::kInputRows>;
+            launch_nvfp4_a4_tma_mma<TmaSchedSingle128>(operands, output, LinearIdentityEpilogue{}, stream,
+                                                       Nvfp4IdentityRows{},
+                                                       pdl::Dependency::Programmatic);
+            return;
+        }
         const auto scratch =
             allocate_nvfp4_a4_workspace(*workspace, x.ne[1], weight.k, kNvfp4A4ResidualTerms, true);
         launch_nvfp4_a4_quantize(x, weight, scratch, Nvfp4ScaleLayout::Tiled128, stream);

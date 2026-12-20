@@ -639,6 +639,13 @@ constexpr std::array kQualified{
     Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, true, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, true, KvCacheStorage::Vq2}},
     Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, true, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::Q4KeyVq2Value}},
     // fp16-gdn-state stays an opt-in candidate (--fast-path fp16-gdn-state), matching all other
     // qwen4_exp configurations: 36-layer FP16 recurrent-state rounding across 210K+ context
     // degrades 262K NIAH (premature_eos_mid_enumeration at 284/2048 on FastQ-RHT16 seed=1234)
@@ -1129,8 +1136,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Every Flash-Next artifact's 36 GDN layers.
     case FastPath::Fp16GdnState:
     case FastPath::Bf16GdnState: return true;
-    // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model) and MTP's under
-    // sampled-mtp-drafts.
+    // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model) and
+    // MTP's under sampled-mtp-drafts.
     case FastPath::BlockVerification:
         return options.speculative.backend == SpeculativeBackend::DFlash2 ||
                options.speculative.backend == SpeculativeBackend::Mtp;
@@ -1148,6 +1155,9 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
         return configuration.kv == KvCacheStorage::Int8Group64 || configuration.kv == KvCacheStorage::BFloat16 ||
                configuration.kv == KvCacheStorage::Fp8E4M3Row256 || configuration.kv == KvCacheStorage::Nvfp4Group16 ||
                configuration.kv == KvCacheStorage::Fp8KeyNvfp4Value;
+    case FastPath::QsaBlk8Pool:
+    case FastPath::QsaHier64_16:
+    case FastPath::HcI8Residual: return true;
     }
     return false;
 }
@@ -1207,6 +1217,9 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
             .prefill_routes        = prefill,
             .gdn_conv_fused        = selected(FastPath::GdnConvFused),
             .qsa_prepare_fused     = selected(FastPath::QsaPrepareFused),
+            .qsa_blk8_pool        = selected(FastPath::QsaBlk8Pool),
+            .qsa_hier64_16         = selected(FastPath::QsaHier64_16),
+            .hc_i8_residual        = selected(FastPath::HcI8Residual),
             .expert_a4_terms       = selected(FastPath::ExpertA4Residual3) ? 3
                                      : selected(FastPath::ExpertA4Residual) ? 2
                                                                              : 0,
@@ -1260,8 +1273,11 @@ FastPathSelection select_fast_paths(const FastPathConfiguration& configuration, 
 }
 
 FastPathSelection select_fast_paths(const execution::Parameters& parameters, const EngineOptions& options) {
+    const bool has_screen_or_tiered =
+        parameters.output_head_screen.has_value() ||
+        (parameters.output_head_tiered && parameters.output_head_tiered->valid());
     return select_fast_paths(fast_path_configuration(parameters, options), parameters.model.config().text,
-                             parameters.model.options(), parameters.output_head_screen.has_value(), options);
+                             parameters.model.options(), has_screen_or_tiered, options);
 }
 
 A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType expert_format,
@@ -1281,6 +1297,10 @@ A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType 
     // 1,280-row gate/up projection at calls of 128 columns is the exception (1.13× exact, still ahead of the BF16
     // tiles' 1.58×).
     out.ggml_dense_prefill = ggml_projections != 0;
+    // Prefill: Q8_G32_FP16 dense, QSA and hyper-connection projections on the W8A8 int8 Tensor Core tiles
+    // (ops::LinearRoutes::Q8A8, >= 128 columns). Serves Dense8 (DenseKernels::Q8) and W4Dense / FastQ-RHT16
+    // (DenseKernels::Nvfp4, whose QSA and hyper-connection projections are Q8_G32_FP16).
+    out.q8_dense_prefill = configuration.dense == DenseKernels::Q8 || configuration.dense == DenseKernels::Nvfp4;
     // Prefill: FP4-Local's MXFP8 dense on the block-scaled pair; not yet measured end to end.
     out.mxfp8_dense = configuration.dense == DenseKernels::Mxfp8;
     // Prefill: the experts' wide calls on the 8-bit tiles (beside their narrow route); GGUF expert banks take
@@ -1312,6 +1332,7 @@ void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {
     // ggml_linear takes the 8-bit tiles ahead of ggml-bf16-prefill's, whose flag stays (the GGUF experts' wide calls
     // take its BF16 tiles without experts_prefill).
     if (ggml_dense_prefill) { fast.prefill_routes = fast.prefill_routes | ops::LinearRoutes::GgmlA8Wide; }
+    if (q8_dense_prefill) { fast.prefill_routes = fast.prefill_routes | ops::LinearRoutes::Q8A8; }
     // The 8-bit pair replaces f16-accumulate-prefill, which the dispatch would otherwise take first from 256 columns.
     if (mxfp8_dense) {
         constexpr auto kF16 = static_cast<std::uint16_t>(ops::LinearRoutes::F16Accumulate);
@@ -1334,6 +1355,7 @@ std::string A8Routes::describe() const {
     if (ggml_dense_prefill) {
         add(prefill, std::to_string(ggml_projections) + " GGUF dense projections (calls of 128 or more columns)");
     }
+    if (q8_dense_prefill) { add(prefill, "the Q8 dense/QSA/HC projections (W8A8 int8 Tensor Cores, >= 128 columns)"); }
     if (mxfp8_dense) { add(prefill, "the MXFP8 dense projections (two E4M3 terms per 32 values, fp8-a8-pair-block32)"); }
     if (experts_prefill) { add(prefill, "the routed experts (calls of more than 128 columns)"); }
     return "decode and verification: " + (decode.empty() ? std::string("none") : decode) +

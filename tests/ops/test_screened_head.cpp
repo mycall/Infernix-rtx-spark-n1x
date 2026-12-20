@@ -21,6 +21,7 @@
 #include "ops/op_family.h"
 #include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/screened_head.h"
+#include "infernix/ops/tiered_lm_head.h"
 #include "ops/linear/linear_test_common.h"
 
 #include <cuda_runtime.h>
@@ -32,6 +33,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -1286,6 +1288,597 @@ INFERNIX_OP_TEST(screened_head) {
                       "top counters satisfy conservation identity");
                 check(stats.candidate_misses == host_top1 && stats.top1_mismatches == host_top1,
                       "top audit matches exact Q4 BF16 top-1 mismatches");
+            }
+            // Tiered 3-bit hot + 1-bit cold Hadamard-32 + exact Top-128 rescore (both BF16 and Q8_G32_FP16 heads, H=2048).
+            {
+                constexpr std::int32_t kCap = 256;
+                std::vector<float> sw_f32(static_cast<std::size_t>(kRows2048) * kH2048);
+                std::vector<std::uint16_t> sw_bf16(sw_f32.size());
+                std::uint32_t st = 12345U;
+                for (std::size_t i = 0; i < sw_f32.size(); ++i) {
+                    st            = st * 1664525U + 1013904223U;
+                    const float f = (static_cast<float>(st >> 8) * (1.0F / 16777216.0F) - 0.5F) * 0.1F;
+                    sw_f32[i]     = f;
+                    sw_bf16[i]    = bf16_bits(f);
+                }
+                const int spikes[4] = {42, 3000, 999, 3999}; // 2 hot (<1024), 2 cold (>=1024)
+                for (int col = 0; col < 4; ++col) {
+                    for (int k = 0; k < kH2048; ++k) {
+                        const std::uint16_t b = hx[static_cast<std::size_t>(col) * kH2048 + k];
+                        sw_bf16[static_cast<std::size_t>(spikes[col]) * kH2048 + k] = b;
+                        // Unpack BF16 to float for Q8 packing.
+                        std::uint32_t bits = static_cast<std::uint32_t>(b) << 16;
+                        float fv = 0.0F;
+                        std::memcpy(&fv, &bits, sizeof(float));
+                        sw_f32[static_cast<std::size_t>(spikes[col]) * kH2048 + k] = fv;
+                    }
+                }
+                DeviceArray<std::int32_t> t_ids_buf(kCap * 4);
+                DeviceArray<float> t_log_buf(kCap * 4);
+                DeviceArray<std::int32_t> t_cnt_buf(4);
+                Tensor t_ids(t_ids_buf.p, DType::I32, {kCap, 4});
+                Tensor t_log(t_log_buf.p, DType::FP32, {kCap, 4});
+                Tensor t_cnt(t_cnt_buf.p, DType::I32, {4});
+                WorkspaceArena t_work(infernix::ops::tiered_lm_head_workspace_bytes(4));
+
+                // 1. BF16 exact head:
+                DeviceArray<std::uint16_t> d_sw_bf16(sw_bf16);
+                Tensor s_bf16_head(d_sw_bf16.p, DType::BF16, {kH2048, kRows2048});
+                const auto exact_sp_bf16 = exact_logits(x, nullptr, &s_bf16_head, kRows2048);
+                const auto t_bf16 =
+                    infernix::ops::build_tiered_lm_head(s_bf16_head, Weight{}, kValid2048, nullptr, 1024);
+                check(t_bf16.valid() && t_bf16.hot_rows == 1024 && t_bf16.cold_rows > 0, "tiered BF16 head built");
+                infernix::ops::ScreenedHeadPolicy tiered_all{
+                    .margin = 1000.0F, .rescored = infernix::ops::kTieredLmHeadTopK};
+                infernix::ops::tiered_lm_head_compact(x, s_bf16_head, Weight{}, t_bf16, tiered_all, t_ids, t_log,
+                                                      t_cnt, t_work, nullptr);
+                cuda(cudaDeviceSynchronize(), "tiered BF16 compact");
+                {
+                    const auto hi = t_ids_buf.host();
+                    const auto hl = t_log_buf.host();
+                    const auto hc = t_cnt_buf.host();
+                    for (int col = 0; col < 4; ++col) {
+                        check(hc[col] == infernix::ops::kTieredLmHeadTopK, "tiered BF16 outputs 128 candidates");
+                        float max_err = 0.0F, bv = -1e30F;
+                        int bid = -1;
+                        for (int j = 0; j < hc[col]; ++j) {
+                            const int id  = hi[static_cast<std::size_t>(col) * kCap + j];
+                            const float v = hl[static_cast<std::size_t>(col) * kCap + j];
+                            max_err       = std::max(max_err, std::abs(v - exact_sp_bf16[static_cast<std::size_t>(col) * kRows2048 + id]));
+                            if (v > bv) { bv = v; bid = id; }
+                        }
+                        check(max_err <= 2e-2F, "tiered BF16 rescored logits match exact BF16 oracle");
+                        check(bid == spikes[col], "tiered BF16 recovers exact hot/cold argmax");
+                    }
+                }
+                const auto check_tiered_policy = [&](const char* label, const std::vector<float>& exact_v,
+                                                     const DeviceArray<float>& d_exact_v,
+                                                     const infernix::ops::TieredLmHeadWeights& tw,
+                                                     const Tensor& bf16_t, const Weight& q8_w,
+                                                     infernix::ops::ScreenedHeadPolicy p, bool expect_cap_dom) {
+                    zero_stats();
+                    p.counters           = d_stats.p;
+                    p.audit_exact_logits = d_exact_v.p;
+                    infernix::ops::tiered_lm_head_compact(x, bf16_t, q8_w, tw, p, t_ids, t_log, t_cnt, t_work, nullptr);
+                    cuda(cudaDeviceSynchronize(), label);
+                    const auto stats  = d_stats.host().front();
+                    const auto hi     = t_ids_buf.host();
+                    const auto hl     = t_log_buf.host();
+                    const auto hc     = t_cnt_buf.host();
+                    unsigned long long host_misses = 0, host_top1 = 0, host_kept = 0;
+                    for (int col = 0; col < 4; ++col) {
+                        host_kept += static_cast<unsigned long long>(hc[col]);
+                        check(hc[col] >= 1 && hc[col] <= p.rescored,
+                              std::string(label) + " column count within [1, rescored]");
+                        const int exp_r = exact_argmax(exact_v, col, false);
+                        bool found      = false;
+                        int srv_r       = 0;
+                        float srv_v     = -INFINITY;
+                        for (int j = 0; j < hc[col]; ++j) {
+                            const std::size_t off = static_cast<std::size_t>(col) * kCap + j;
+                            const int r           = hi[off];
+                            const float v         = hl[off];
+                            if (r == exp_r) { found = true; }
+                            if (v > srv_v || (v == srv_v && r < srv_r)) {
+                                srv_v = v;
+                                srv_r = r;
+                            }
+                        }
+                        if (!found) { ++host_misses; }
+                        if (srv_r != exp_r) { ++host_top1; }
+                    }
+                    check(stats.columns == 4 && stats.audited_columns == 4,
+                          std::string(label) + " tracked and audited 4 columns");
+                    check(stats.rescored == host_kept, std::string(label) + " stats.rescored matches host kept sum");
+                    check(stats.list_candidates == stats.rescored + stats.margin_dropped + stats.cap_dropped,
+                          std::string(label) + " satisfies conservation identity");
+                    if (expect_cap_dom) {
+                        check(stats.rescored == 4ULL * static_cast<unsigned long long>(p.rescored) &&
+                                  stats.margin_dropped == 0 && stats.cap_dropped > 0,
+                              std::string(label) + " cap-dominated counters");
+                    } else {
+                        check(stats.cap_dropped == 0 && stats.margin_dropped > 0 &&
+                                  stats.rescored < 4ULL * static_cast<unsigned long long>(p.rescored),
+                              std::string(label) + " margin-dominated counters");
+                    }
+                    check(stats.candidate_misses == host_misses && stats.top1_mismatches == host_top1,
+                          std::string(label) + " audit matches exact candidate_misses and top1_mismatches");
+                };
+                DeviceArray<float> d_exact_sp_bf16(exact_sp_bf16);
+                check_tiered_policy("tiered BF16 cap policy", exact_sp_bf16, d_exact_sp_bf16, t_bf16, s_bf16_head,
+                                    Weight{}, {.margin = 1000.0F, .rescored = 64}, true);
+                check_tiered_policy("tiered BF16 margin policy", exact_sp_bf16, d_exact_sp_bf16, t_bf16, s_bf16_head,
+                                    Weight{}, {.margin = 0.0F, .rescored = 128}, false);
+
+                const auto check_tiered_radius_certificate =
+                    [&](const char* label, const infernix::ops::TieredLmHeadWeights& tw,
+                        const std::function<double(int, int)>& exact_w) {
+                        check(tw.row_radius.bytes == static_cast<std::size_t>(tw.valid_rows) * sizeof(float),
+                              std::string(label) + " row_radius buffer size == valid_rows * sizeof(float)");
+                        std::vector<float> radii(static_cast<std::size_t>(tw.valid_rows));
+                        cuda(cudaMemcpy(radii.data(), tw.row_radius.p, radii.size() * sizeof(float),
+                                        cudaMemcpyDeviceToHost),
+                             "copy row_radius");
+
+                        const auto decode_fp8_e4m3_host = [](std::uint8_t b) -> double {
+                            const int exp  = (b >> 3) & 0xF;
+                            const int mant = b & 0x7;
+                            if (exp == 0) { return (static_cast<double>(mant) / 8.0) * std::ldexp(1.0, -6); }
+                            return (1.0 + static_cast<double>(mant) / 8.0) * std::ldexp(1.0, exp - 7);
+                        };
+                        const auto decode_u3_lm_host = [](std::uint32_t q) -> double {
+                            const double a = (q & 1U) ? 0.75601 : 0.24509;
+                            const double b = (q & 1U) ? 2.15195 : 1.34391;
+                            const double w = (q & 2U) ? b : a;
+                            return (q & 4U) ? -w : w;
+                        };
+                        const auto had32_host = [](std::vector<double>& v) {
+                            const double inv_sqrt32 = 0.17677669529663688;
+                            for (int g = 0; g < kH2048 / 32; ++g) {
+                                double* p = v.data() + g * 32;
+                                for (int s = 1; s < 32; s <<= 1) {
+                                    for (int i = 0; i < 32; ++i) {
+                                        if ((i & s) == 0) {
+                                            const double a = p[i];
+                                            const double b = p[i + s];
+                                            p[i]           = a + b;
+                                            p[i + s]       = a - b;
+                                        }
+                                    }
+                                }
+                                for (int i = 0; i < 32; ++i) { p[i] *= inv_sqrt32; }
+                            }
+                        };
+
+                        std::vector<std::uint32_t> h_q3(tw.w_q3_hot.bytes / sizeof(std::uint32_t));
+                        std::vector<std::uint32_t> h_s3(tw.w_s3_hot.bytes / sizeof(std::uint32_t));
+                        std::vector<std::uint32_t> h_q1(tw.w_q1_cold.bytes / sizeof(std::uint32_t));
+                        std::vector<std::uint16_t> h_rs1(tw.w_rs1_cold.bytes / sizeof(std::uint16_t));
+                        if (!h_q3.empty()) {
+                            cuda(cudaMemcpy(h_q3.data(), tw.w_q3_hot.p, tw.w_q3_hot.bytes, cudaMemcpyDeviceToHost),
+                                 "copy q3");
+                            cuda(cudaMemcpy(h_s3.data(), tw.w_s3_hot.p, tw.w_s3_hot.bytes, cudaMemcpyDeviceToHost),
+                                 "copy s3");
+                        }
+                        if (!h_q1.empty()) {
+                            cuda(cudaMemcpy(h_q1.data(), tw.w_q1_cold.p, tw.w_q1_cold.bytes, cudaMemcpyDeviceToHost),
+                                 "copy q1");
+                            cuda(cudaMemcpy(h_rs1.data(), tw.w_rs1_cold.p, tw.w_rs1_cold.bytes, cudaMemcpyDeviceToHost),
+                                 "copy rs1");
+                        }
+
+                        std::vector<std::vector<double>> x_raw(4, std::vector<double>(kH2048));
+                        std::vector<std::vector<double>> x_had(4, std::vector<double>(kH2048));
+                        double x_norm[4] = {};
+                        for (int col = 0; col < 4; ++col) {
+                            double n2 = 0.0;
+                            for (int k = 0; k < kH2048; ++k) {
+                                const double xv = qw::bf16_to_f32(hx[static_cast<std::size_t>(col) * kH2048 + k]);
+                                x_raw[col][k]   = xv;
+                                x_had[col][k]   = xv;
+                                n2 += xv * xv;
+                            }
+                            had32_host(x_had[col]);
+                            x_norm[col] = std::sqrt(n2);
+                        }
+
+                        int bad_radii = 0;
+                        int violations = 0;
+                        std::vector<double> w_hat(kH2048);
+                        for (int v = 0; v < tw.valid_rows; ++v) {
+                            if (!std::isfinite(radii[v]) || radii[v] < 0.0F) {
+                                ++bad_radii;
+                                continue;
+                            }
+                            std::fill(w_hat.begin(), w_hat.end(), 0.0);
+                            if (v < tw.hot_rows) {
+                                const int n_blk    = v >> 5;
+                                const int row_lane = v & 31;
+                                for (int sg = 0; sg < 16; ++sg) {
+                                    const std::size_t qb =
+                                        (static_cast<std::size_t>(n_blk) * 16 + sg) * 96ULL + row_lane;
+                                    const std::uint32_t q[12] = {
+                                        h_q3[(qb + 0 * 32) * 4 + 0], h_q3[(qb + 0 * 32) * 4 + 1],
+                                        h_q3[(qb + 0 * 32) * 4 + 2], h_q3[(qb + 0 * 32) * 4 + 3],
+                                        h_q3[(qb + 1 * 32) * 4 + 0], h_q3[(qb + 1 * 32) * 4 + 1],
+                                        h_q3[(qb + 1 * 32) * 4 + 2], h_q3[(qb + 1 * 32) * 4 + 3],
+                                        h_q3[(qb + 2 * 32) * 4 + 0], h_q3[(qb + 2 * 32) * 4 + 1],
+                                        h_q3[(qb + 2 * 32) * 4 + 2], h_q3[(qb + 2 * 32) * 4 + 3],
+                                    };
+                                    const std::uint32_t sp =
+                                        h_s3[(static_cast<std::size_t>(n_blk) * 16 + sg) * 32 + row_lane];
+                                    for (int g4 = 0; g4 < 4; ++g4) {
+                                        const std::uint32_t u0 = q[g4 * 3 + 0];
+                                        const std::uint32_t u1 = q[g4 * 3 + 1];
+                                        const std::uint32_t u2 = q[g4 * 3 + 2];
+                                        const std::uint8_t sfp8 =
+                                            static_cast<std::uint8_t>((sp >> (8 * g4)) & 0xFFU);
+                                        const double eff_s =
+                                            decode_fp8_e4m3_host(sfp8) * static_cast<double>(tw.ws2_3b);
+                                        const int gbase = (sg * 4 + g4) * 32;
+                                        for (int j = 0; j < 10; ++j) {
+                                            w_hat[gbase + j] =
+                                                eff_s > 0.0 ? decode_u3_lm_host((u0 >> (3 * j)) & 7U) * eff_s : 0.0;
+                                            w_hat[gbase + 10 + j] =
+                                                eff_s > 0.0 ? decode_u3_lm_host((u1 >> (3 * j)) & 7U) * eff_s : 0.0;
+                                            w_hat[gbase + 20 + j] =
+                                                eff_s > 0.0 ? decode_u3_lm_host((u2 >> (3 * j)) & 7U) * eff_s : 0.0;
+                                        }
+                                        const std::uint32_t q30 = (u0 >> 30) | ((u2 >> 28) & 4U);
+                                        const std::uint32_t q31 = (u1 >> 30) | ((u2 >> 29) & 4U);
+                                        w_hat[gbase + 30] = eff_s > 0.0 ? decode_u3_lm_host(q30) * eff_s : 0.0;
+                                        w_hat[gbase + 31] = eff_s > 0.0 ? decode_u3_lm_host(q31) * eff_s : 0.0;
+                                    }
+                                }
+                            } else {
+                                const int r        = v - tw.hot_rows;
+                                const int n_blk    = r >> 5;
+                                const int row_lane = r & 31;
+                                const double rs    = qw::f16_to_f32(h_rs1[r]);
+                                for (int sg = 0; sg < 16; ++sg) {
+                                    const std::size_t qb =
+                                        (static_cast<std::size_t>(n_blk) * 16 + sg) * 32ULL + row_lane;
+                                    for (int g4 = 0; g4 < 4; ++g4) {
+                                        const std::uint32_t wbit = h_q1[qb * 4 + g4];
+                                        const int gbase          = (sg * 4 + g4) * 32;
+                                        for (int lane = 0; lane < 32; ++lane) {
+                                            w_hat[gbase + lane] = ((wbit >> lane) & 1U) ? -rs : rs;
+                                        }
+                                    }
+                                }
+                            }
+
+                            for (int col = 0; col < 4; ++col) {
+                                double dot_ex = 0.0;
+                                double dot_ht = 0.0;
+                                for (int k = 0; k < kH2048; ++k) {
+                                    dot_ex += exact_w(v, k) * x_raw[col][k];
+                                    dot_ht += w_hat[k] * x_had[col][k];
+                                }
+                                if (std::abs(dot_ex - dot_ht) > static_cast<double>(radii[v]) * x_norm[col]) {
+                                    ++violations;
+                                }
+                            }
+                            if (v == 42 || v == tw.hot_rows + 17) {
+                                // Adversarial x = w_v - w_hat_v in physical space saturates Cauchy-Schwarz.
+                                std::vector<double> w_hat_phys = w_hat;
+                                had32_host(w_hat_phys);
+                                double diff_norm2 = 0.0;
+                                for (int k = 0; k < kH2048; ++k) {
+                                    const double d = exact_w(v, k) - w_hat_phys[k];
+                                    diff_norm2 += d * d;
+                                }
+                                const double diff_norm = std::sqrt(diff_norm2);
+                                if (diff_norm > static_cast<double>(radii[v])) { ++violations; }
+                            }
+                        }
+                        check(bad_radii == 0, std::string(label) + " all row_radius values finite and non-negative");
+                        check(violations == 0,
+                              std::string(label) + " Cauchy-Schwarz certificate holds across all valid rows");
+                    };
+
+                check_tiered_radius_certificate("tiered BF16 radius certificate", t_bf16, [&](int r, int k) -> double {
+                    return qw::bf16_to_f32(sw_bf16[static_cast<std::size_t>(r) * kH2048 + k]);
+                });
+
+                // 2. Q8_G32_FP16 exact head:
+                std::vector<std::int8_t> sq8_codes(static_cast<std::size_t>(kRows2048) * kH2048);
+                std::vector<std::uint16_t> sq8_scales(static_cast<std::size_t>(kRows2048) * (kH2048 / 32));
+                for (int r = 0; r < kRows2048; ++r) {
+                    for (int g = 0; g < kH2048 / 32; ++g) {
+                        float am = 0.0F;
+                        for (int j = 0; j < 32; ++j) {
+                            am = std::max(am, std::abs(sw_f32[static_cast<std::size_t>(r) * kH2048 + g * 32 + j]));
+                        }
+                        const float sc = am > 0.0F ? (am / 127.0F) : 1.0F;
+                        const _Float16 hsc = static_cast<_Float16>(sc);
+                        std::uint16_t hbits = 0;
+                        std::memcpy(&hbits, &hsc, 2);
+                        sq8_scales[static_cast<std::size_t>(r) * (kH2048 / 32) + g] = hbits;
+                        const float eff_sc = static_cast<float>(hsc);
+                        for (int j = 0; j < 32; ++j) {
+                            const float v = sw_f32[static_cast<std::size_t>(r) * kH2048 + g * 32 + j];
+                            const int q   = eff_sc > 0.0F ? std::clamp(static_cast<int>(std::lround(v / eff_sc)), -127, 127) : 0;
+                            sq8_codes[static_cast<std::size_t>(r) * kH2048 + g * 32 + j] = static_cast<std::int8_t>(q);
+                        }
+                    }
+                }
+                DeviceArray<std::int8_t> d_sq8_c(sq8_codes);
+                DeviceArray<std::uint16_t> d_sq8_s(sq8_scales);
+                Weight sw_q8{};
+                sw_q8.qtype           = QType::Q8_G32_FP16;
+                sw_q8.layout          = QuantLayout::RowSplit;
+                sw_q8.n               = kRows2048;
+                sw_q8.k               = kH2048;
+                sw_q8.padded_shape[0] = kRows2048;
+                sw_q8.padded_shape[1] = kH2048;
+                sw_q8.qdata           = d_sq8_c.p;
+                sw_q8.scales          = d_sq8_s.p;
+                const auto exact_sp_q8 = exact_logits(x, &sw_q8, nullptr, kRows2048);
+                const auto t_q8 = infernix::ops::build_tiered_lm_head(Tensor{}, sw_q8, kValid2048, nullptr, 1024);
+                check(t_q8.valid(), "tiered Q8 head built");
+                infernix::ops::tiered_lm_head_compact(x, Tensor{}, sw_q8, t_q8, tiered_all, t_ids, t_log, t_cnt, t_work,
+                                                      nullptr);
+                cuda(cudaDeviceSynchronize(), "tiered Q8 compact");
+                {
+                    const auto hi = t_ids_buf.host();
+                    const auto hl = t_log_buf.host();
+                    const auto hc = t_cnt_buf.host();
+                    for (int col = 0; col < 4; ++col) {
+                        check(hc[col] == infernix::ops::kTieredLmHeadTopK, "tiered Q8 outputs 128 candidates");
+                        float max_err = 0.0F, bv = -1e30F;
+                        int bid = -1;
+                        for (int j = 0; j < hc[col]; ++j) {
+                            const int id  = hi[static_cast<std::size_t>(col) * kCap + j];
+                            const float v = hl[static_cast<std::size_t>(col) * kCap + j];
+                            max_err       = std::max(max_err, std::abs(v - exact_sp_q8[static_cast<std::size_t>(col) * kRows2048 + id]));
+                            if (v > bv) { bv = v; bid = id; }
+                        }
+                        check(max_err <= 1e-3F, "tiered Q8 rescored logits match exact Q8 oracle");
+                        check(bid == spikes[col], "tiered Q8 recovers exact hot/cold argmax");
+                    }
+                }
+                DeviceArray<float> d_exact_sp_q8(exact_sp_q8);
+                check_tiered_policy("tiered Q8 cap policy", exact_sp_q8, d_exact_sp_q8, t_q8, Tensor{}, sw_q8,
+                                    {.margin = 1000.0F, .rescored = 64}, true);
+                check_tiered_policy("tiered Q8 margin policy", exact_sp_q8, d_exact_sp_q8, t_q8, Tensor{}, sw_q8,
+                                    {.margin = 0.0F, .rescored = 128}, false);
+                check_tiered_radius_certificate("tiered Q8 radius certificate", t_q8, [&](int r, int k) -> double {
+                    return static_cast<double>(sq8_codes[static_cast<std::size_t>(r) * kH2048 + k]) *
+                           static_cast<double>(
+                               qw::f16_to_f32(sq8_scales[static_cast<std::size_t>(r) * (kH2048 / 32) + k / 32]));
+                });
+            }
+            {
+                // Dedicated Top-16 ordering and lower-ID tie-break test for tiered_lm_head_topk
+                // (sort_top16_from_compact_kernel) on both BF16 and Q8_G32_FP16 tiered heads.
+                // Dense Gram-Schmidt orthogonal columns keep Had-32 spectra dense and cross-talk near zero.
+                std::vector<std::uint16_t> hx_tk(static_cast<std::size_t>(kH2048) * 4);
+                std::vector<std::vector<double>> basis(4, std::vector<double>(kH2048));
+                std::uint32_t tk_st = 24680U;
+                for (int col = 0; col < 4; ++col) {
+                    for (int k = 0; k < kH2048; ++k) {
+                        tk_st         = tk_st * 1664525U + 1013904223U;
+                        basis[col][k] = (static_cast<double>(tk_st >> 8) * (1.0 / 16777216.0) - 0.5) * 2.0;
+                    }
+                    for (int prev = 0; prev < col; ++prev) {
+                        double dot = 0.0, norm2 = 0.0;
+                        for (int k = 0; k < kH2048; ++k) {
+                            dot += basis[col][k] * basis[prev][k];
+                            norm2 += basis[prev][k] * basis[prev][k];
+                        }
+                        const double proj = dot / norm2;
+                        for (int k = 0; k < kH2048; ++k) { basis[col][k] -= proj * basis[prev][k]; }
+                    }
+                    double norm2 = 0.0;
+                    for (int k = 0; k < kH2048; ++k) { norm2 += basis[col][k] * basis[col][k]; }
+                    const double scale = std::sqrt(static_cast<double>(kH2048) * 0.25 / norm2);
+                    for (int k = 0; k < kH2048; ++k) {
+                        basis[col][k] *= scale;
+                        hx_tk[static_cast<std::size_t>(col) * kH2048 + k] =
+                            bf16_bits(static_cast<float>(basis[col][k]));
+                    }
+                }
+                DeviceArray<std::uint16_t> dx_tk(hx_tk);
+                const Tensor x_tk(dx_tk.p, DType::BF16, {kH2048, 4});
+
+                std::vector<float> tk_f32(static_cast<std::size_t>(kRows2048) * kH2048);
+                for (float& v : tk_f32) {
+                    tk_st = tk_st * 1664525U + 1013904223U;
+                    v     = (static_cast<float>(tk_st >> 8) * (1.0F / 16777216.0F) - 0.5F) * 0.1F;
+                }
+                const auto row_id = [](int block, int slot) { return block * 128 + 1 + slot * 7; };
+                std::vector<std::uint8_t> used(kRows2048, 0);
+                const auto plant_row = [&](int r, int col, float alpha, bool must_be_valid = true) {
+                    if (must_be_valid) {
+                        check(r >= 0 && r < kValid2048 && used[r] == 0, "unique valid planted row id");
+                    } else {
+                        check(r >= kValid2048 && r < kRows2048 && used[r] == 0, "unique invalid sentinel row id");
+                    }
+                    used[r] = 1;
+                    for (int k = 0; k < kH2048; ++k) {
+                        const std::uint32_t bits = static_cast<std::uint32_t>(
+                            hx_tk[static_cast<std::size_t>(col) * kH2048 + k]) << 16;
+                        float xval = 0.0F;
+                        std::memcpy(&xval, &bits, sizeof(float));
+                        tk_f32[static_cast<std::size_t>(r) * kH2048 + k] = alpha * xval;
+                    }
+                };
+                // Out-of-bounds sentinel row >= kValid2048 must never appear in Top-16.
+                plant_row(4010, 0, 1.25F, false);
+
+                // Col 0: 36-way exact tie (hot + cold, straddling i0 [0..31] and i1 [32..63]).
+                std::vector<int> col0_ids;
+                for (int b = 0; b < 32; ++b) { col0_ids.push_back(row_id(b, 0)); }
+                for (int b : {1, 9, 17, 25}) { col0_ids.push_back(row_id(b, 1)); }
+                for (int r : col0_ids) { plant_row(r, 0, 1.00F); }
+                std::sort(col0_ids.begin(), col0_ids.end());
+                const std::vector<int> exp0(col0_ids.begin(), col0_ids.begin() + 16);
+
+                // Col 1: 10 two-way tied tiers (1 hot < 1024, 1 cold >= 1024 per tier).
+                const int col1_hot[10]  = {row_id(7, 2), row_id(6, 2), row_id(5, 2), row_id(4, 2), row_id(3, 1),
+                                           row_id(3, 2), row_id(2, 1), row_id(2, 2), row_id(1, 2), row_id(0, 2)};
+                const int col1_cold[10] = {row_id(8, 2),  row_id(9, 2),  row_id(10, 2), row_id(11, 2), row_id(12, 2),
+                                           row_id(13, 2), row_id(14, 2), row_id(15, 2), row_id(16, 2), row_id(17, 2)};
+                std::vector<int> exp1;
+                for (int t_idx = 0; t_idx < 10; ++t_idx) {
+                    const float alpha = 1.00F - 0.04F * static_cast<float>(t_idx);
+                    plant_row(col1_hot[t_idx], 1, alpha);
+                    plant_row(col1_cold[t_idx], 1, alpha);
+                    if (t_idx < 8) {
+                        exp1.push_back(col1_hot[t_idx]);
+                        exp1.push_back(col1_cold[t_idx]);
+                    }
+                }
+
+                // Col 2: 14 strictly decreasing distinct rows + 5-way boundary tie across ranks 14..15.
+                std::vector<int> exp2;
+                for (int r = 0; r < 14; ++r) {
+                    const int id = (r % 2 == 0) ? row_id(18 + r / 2, 3) : row_id(r / 2, 3);
+                    plant_row(id, 2, 1.00F - 0.02F * static_cast<float>(r));
+                    exp2.push_back(id);
+                }
+                std::vector<int> col2_tie = {row_id(27, 3), row_id(7, 3), row_id(26, 3), row_id(4, 1), row_id(25, 3)};
+                for (int id : col2_tie) { plant_row(id, 2, 0.68F); }
+                std::sort(col2_tie.begin(), col2_tie.end());
+                exp2.push_back(col2_tie[0]);
+                exp2.push_back(col2_tie[1]);
+
+                // Col 3: 18 strictly distinct tiers ordered descending by row ID (verifies no tie-break inversion).
+                std::vector<int> col3_ids;
+                for (int b : {28, 29, 30, 31}) { col3_ids.push_back(row_id(b, 3)); }
+                for (int b : {19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 6, 5}) {
+                    col3_ids.push_back(row_id(b, 1));
+                }
+                std::sort(col3_ids.begin(), col3_ids.end(), std::greater<int>());
+                for (int r = 0; r < 18; ++r) { plant_row(col3_ids[r], 3, 1.00F - 0.02F * static_cast<float>(r)); }
+                const std::vector<int> exp3(col3_ids.begin(), col3_ids.begin() + 16);
+
+                std::vector<std::uint16_t> tk_bf16(tk_f32.size());
+                for (std::size_t i = 0; i < tk_f32.size(); ++i) { tk_bf16[i] = bf16_bits(tk_f32[i]); }
+                DeviceArray<std::uint16_t> d_tk_bf16(tk_bf16);
+                const Tensor tk_bf16_head(d_tk_bf16.p, DType::BF16, {kH2048, kRows2048});
+                const auto tk_t_bf16 =
+                    infernix::ops::build_tiered_lm_head(tk_bf16_head, Weight{}, kValid2048, nullptr, 1024);
+
+                std::vector<std::int8_t> tk_q8_c(static_cast<std::size_t>(kRows2048) * kH2048);
+                std::vector<std::uint16_t> tk_q8_s(static_cast<std::size_t>(kRows2048) * (kH2048 / 32));
+                for (int r = 0; r < kRows2048; ++r) {
+                    for (int g = 0; g < kH2048 / 32; ++g) {
+                        float am = 0.0F;
+                        for (int j = 0; j < 32; ++j) {
+                            am = std::max(am, std::abs(tk_f32[static_cast<std::size_t>(r) * kH2048 + g * 32 + j]));
+                        }
+                        const float sc     = am > 0.0F ? (am / 127.0F) : 1.0F;
+                        const _Float16 hsc = static_cast<_Float16>(sc);
+                        std::uint16_t hb   = 0;
+                        std::memcpy(&hb, &hsc, 2);
+                        tk_q8_s[static_cast<std::size_t>(r) * (kH2048 / 32) + g] = hb;
+                        const float eff_sc                                        = static_cast<float>(hsc);
+                        for (int j = 0; j < 32; ++j) {
+                            const float v = tk_f32[static_cast<std::size_t>(r) * kH2048 + g * 32 + j];
+                            const int q   = eff_sc > 0.0F
+                                                ? std::clamp(static_cast<int>(std::lround(v / eff_sc)), -127, 127)
+                                                : 0;
+                            tk_q8_c[static_cast<std::size_t>(r) * kH2048 + g * 32 + j] = static_cast<std::int8_t>(q);
+                        }
+                    }
+                }
+                DeviceArray<std::int8_t> d_tk_q8_c(tk_q8_c);
+                DeviceArray<std::uint16_t> d_tk_q8_s(tk_q8_s);
+                Weight tk_q8{};
+                tk_q8.qtype           = QType::Q8_G32_FP16;
+                tk_q8.layout          = QuantLayout::RowSplit;
+                tk_q8.n               = kRows2048;
+                tk_q8.k               = kH2048;
+                tk_q8.padded_shape[0] = kRows2048;
+                tk_q8.padded_shape[1] = kH2048;
+                tk_q8.qdata           = d_tk_q8_c.p;
+                tk_q8.scales          = d_tk_q8_s.p;
+                const auto tk_t_q8    = infernix::ops::build_tiered_lm_head(Tensor{}, tk_q8, kValid2048, nullptr, 1024);
+
+                DeviceArray<std::int32_t> top_ids_buf(16 * 4);
+                DeviceArray<float> top_sc_buf(16 * 4);
+                Tensor top_ids(top_ids_buf.p, DType::I32, {16, 4});
+                Tensor top_sc(top_sc_buf.p, DType::FP32, {16, 4});
+
+                DeviceArray<std::int32_t> ref_ids_buf(64 * 4);
+                DeviceArray<float> ref_sc_buf(64 * 4);
+                DeviceArray<std::int32_t> ref_cnt_buf(4);
+                Tensor ref_ids(ref_ids_buf.p, DType::I32, {64, 4});
+                Tensor ref_sc(ref_sc_buf.p, DType::FP32, {64, 4});
+                Tensor ref_cnt(ref_cnt_buf.p, DType::I32, {4});
+
+                WorkspaceArena tk_work(infernix::ops::tiered_lm_head_workspace_bytes(4) + 64ULL * 4ULL * 8ULL +
+                                       4ULL * 4ULL + 4096ULL);
+
+                const std::vector<int>* const expected[4] = {&exp0, &exp1, &exp2, &exp3};
+                const auto check_topk = [&](const char* label, const Tensor& bf16_t, const Weight& q8_w,
+                                            const infernix::ops::TieredLmHeadWeights& tw) {
+                    infernix::ops::tiered_lm_head_topk(x_tk, bf16_t, q8_w, tw, top_ids, top_sc, tk_work, nullptr);
+                    infernix::ops::tiered_lm_head_compact(
+                        x_tk, bf16_t, q8_w, tw,
+                        infernix::ops::ScreenedHeadPolicy{.margin = std::numeric_limits<float>::max(), .rescored = 64},
+                        ref_ids, ref_sc, ref_cnt, tk_work, nullptr);
+                    cuda(cudaDeviceSynchronize(), label);
+
+                    const auto hi  = top_ids_buf.host();
+                    const auto hs  = top_sc_buf.host();
+                    const auto ri  = ref_ids_buf.host();
+                    const auto rs  = ref_sc_buf.host();
+                    const auto rc  = ref_cnt_buf.host();
+                    for (int col = 0; col < 4; ++col) {
+                        check(rc[col] == 64, std::string(label) + " compact ref count == 64");
+                        struct Pair {
+                            std::int32_t id;
+                            float sc;
+                        };
+                        std::vector<Pair> cands(static_cast<std::size_t>(rc[col]));
+                        for (int j = 0; j < rc[col]; ++j) {
+                            const std::size_t off = static_cast<std::size_t>(col) * 64 + j;
+                            cands[j]              = {ri[off], rs[off]};
+                        }
+                        std::sort(cands.begin(), cands.end(), [](const Pair& a, const Pair& b) {
+                            return (a.sc > b.sc) || (a.sc == b.sc && a.id < b.id);
+                        });
+                        for (int r = 0; r < 16; ++r) {
+                            const std::size_t off = static_cast<std::size_t>(col) * 16 + r;
+                            check(hi[off] >= 0 && hi[off] < kValid2048,
+                                  std::string(label) + " topk id within valid_rows");
+                            check(hi[off] == cands[r].id &&
+                                      std::memcmp(&hs[off], &cands[r].sc, sizeof(float)) == 0,
+                                  std::string(label) + " topk matches host-sorted compact bits");
+                            check(hi[off] == (*expected[col])[r],
+                                  std::string(label) + " topk matches planted ordering and lower-ID tie-break");
+                        }
+                    }
+                    const std::size_t c0 = 0;
+                    for (int r = 1; r < 16; ++r) {
+                        check(std::memcmp(&hs[c0 + r], &hs[c0], sizeof(float)) == 0,
+                              std::string(label) + " col 0 tied scores bit-identical");
+                    }
+                    const std::size_t c1 = 16;
+                    for (int t_idx = 0; t_idx < 8; ++t_idx) {
+                        const float a = hs[c1 + t_idx * 2];
+                        const float b = hs[c1 + t_idx * 2 + 1];
+                        check(std::memcmp(&a, &b, sizeof(float)) == 0,
+                              std::string(label) + " col 1 pair scores bit-identical");
+                        if (t_idx > 0) {
+                            check(hs[c1 + (t_idx - 1) * 2] > a,
+                                  std::string(label) + " col 1 tier scores strictly descending");
+                        }
+                    }
+                };
+                check_topk("tiered BF16 top16 tie-break", tk_bf16_head, Weight{}, tk_t_bf16);
+                check_topk("tiered Q8 top16 tie-break", Tensor{}, tk_q8, tk_t_q8);
+
+                Tensor bad_ids(top_ids_buf.p, DType::I32, {15, 4});
+                bool bad_topk_threw = false;
+                try {
+                    infernix::ops::tiered_lm_head_topk(x_tk, tk_bf16_head, Weight{}, tk_t_bf16, bad_ids, top_sc,
+                                                       tk_work, nullptr);
+                } catch (const std::invalid_argument&) { bad_topk_threw = true; }
+                check(bad_topk_threw, "tiered_lm_head_topk rejects bad output shape");
             }
         }
     } catch (const std::exception& e) {

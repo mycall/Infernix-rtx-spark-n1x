@@ -6,6 +6,8 @@
 #include <atomic>
 #include <barrier>
 #include <iostream>
+#include <new>
+#include <cstdlib>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -14,6 +16,35 @@
 
 using namespace infernix::models::qwen3_5;
 using infernix::TokenId;
+
+namespace {
+
+// This binary's operator new keeps each block's requested size in a 16-byte header, so g_live_bytes is the bytes
+// every live allocation asked for (RX-36's measure).
+std::atomic<long long> g_live_bytes{0};
+// When >= 0: the number of allocations to grant before one fails with bad_alloc; the failure disarms it (RX-37).
+std::atomic<long long> g_fail_after{-1};
+
+} // namespace
+
+void* operator new(std::size_t bytes) {
+    if (const long long left = g_fail_after.load(std::memory_order_relaxed); left >= 0) {
+        g_fail_after.store(left - 1, std::memory_order_relaxed);
+        if (left == 0) { throw std::bad_alloc(); }
+    }
+    void* block = std::malloc(bytes + 16);
+    if (block == nullptr) { throw std::bad_alloc(); }
+    *static_cast<std::size_t*>(block) = bytes;
+    g_live_bytes.fetch_add(static_cast<long long>(bytes), std::memory_order_relaxed);
+    return static_cast<char*>(block) + 16;
+}
+void operator delete(void* p) noexcept {
+    if (p == nullptr) { return; }
+    void* block = static_cast<char*>(p) - 16;
+    g_live_bytes.fetch_sub(static_cast<long long>(*static_cast<std::size_t*>(block)), std::memory_order_relaxed);
+    std::free(block);
+}
+void operator delete(void* p, std::size_t) noexcept { operator delete(p); }
 
 namespace {
 
@@ -367,8 +398,70 @@ void randomized_sources() {
 
 } // namespace
 
+// RX-36: a pinned snapshot's charge covers what the view allocates (its copied entries and its lookup probes): bind an
+// empty request over N published sources, keep its snapshot, drop the request, and compare the live bytes it left
+// with the growth of archive.bytes(). Single-threaded, so the global live count is the view's alone.
+void snapshot_charge_covers_its_allocations() {
+    for (const std::uint32_t n : {16U, 128U, 1024U}) {
+        NgramArchive archive(NgramArchiveLimits{256ULL << 20, 512ULL << 20, 4, 1024});
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const auto source = text(32, static_cast<TokenId>(1000 + 64 * i));
+            require(archive.publish(begin(archive, "s", source)), "seed publication");
+        }
+        const long long live_before    = g_live_bytes.load();
+        const std::size_t charge_before = archive.bytes();
+        auto request = archive.begin("s", {});
+        require(request != nullptr, "the bind was refused");
+        auto snapshot = request->snapshot();
+        request.reset();
+        const long long live      = g_live_bytes.load() - live_before;
+        const long long charged   = static_cast<long long>(archive.bytes()) - static_cast<long long>(charge_before);
+        if (charged < live) {
+            std::cerr << "sources " << n << ": the snapshot holds " << live << " bytes, charged " << charged << "\n";
+        }
+        require(charged >= live, "a pinned snapshot holds more bytes than it is charged");
+        snapshot.reset();
+        require(archive.bytes() == charge_before, "the released snapshot left a charge");
+    }
+}
+
+// RX-37: a fork that fails at any allocation, or whose bound request is dropped before its publication, leaves the
+// destination as if it had never been asked for: the identical fork then binds with all the parent's sources, a second
+// bind of the key is refused while it is active, and only its publication advertises a generation.
+void failed_fork_is_retryable() {
+    NgramArchive archive(NgramArchiveLimits{256ULL << 20, 512ULL << 20, 4, 64});
+    std::vector<std::vector<TokenId>> sources;
+    std::vector<NgramSourceView> views;
+    for (int i = 0; i < 16; ++i) { sources.push_back(text(32, static_cast<TokenId>(1000 + 64 * i))); }
+    for (const auto& source : sources) { views.push_back({source, NgramSourceKind::Tool}); }
+    require(archive.publish(archive.begin("parent", views)), "parent publication");
+    const std::uint64_t parent = archive.stats("parent").generation;
+    bool bound = false;
+    for (long long fail = 0; fail < 1000 && !bound; ++fail) {
+        g_fail_after = fail;
+        auto attempt = archive.begin("child", {}, {}, "parent", parent);
+        g_fail_after = -1;
+        bound        = attempt != nullptr; // the fault came after the bind's last allocation: drop it unpublished
+        attempt.reset();
+        require(archive.stats("child").generation == 0, "an unpublished fork advertised a generation");
+        auto retry = archive.begin("child", {}, {}, "parent", parent);
+        if (!retry) { std::cerr << "fault at allocation " << fail << "\n"; }
+        require(retry != nullptr, "a failed or dropped fork blocked its retry");
+        require(archive.stats("child").sources == sources.size(), "the retried fork lost inherited sources");
+        require(!archive.begin("child", {}, {}, "parent", parent) && !archive.begin("child", {}),
+                "a second bind of an active key was not refused");
+        require(archive.publish(std::move(retry)) && archive.stats("child").generation > parent,
+                "the retried fork's publication did not advertise a generation");
+        require(!archive.begin("child", {}, {}, "parent", parent), "a fork merged into a published destination");
+        archive.clear("child");
+    }
+    require(bound, "no fault position let the fork bind");
+}
+
 int main() {
     try {
+        snapshot_charge_covers_its_allocations();
+        failed_fork_is_retryable();
         lifecycle();
         compaction_and_dedup();
         owner_lifetime();
