@@ -117,7 +117,7 @@ struct Schedule {
 // its fragment loads without changing any output bit.
 template <int Terms, class G = FlashNextExperts>
 struct ScheduleResidual : Schedule {
-    static_assert(Terms >= 2 && Terms <= kMaxResidualTerms);
+    static_assert(Terms >= 1 && Terms <= kMaxResidualTerms);
     static constexpr int kTerms  = Terms;
     static constexpr int kStages = 2;
     static constexpr std::uint32_t kStageBytes =
@@ -192,6 +192,23 @@ __device__ __forceinline__ void bulk_load(void* destination, const void* source,
                  : "r"(smem_addr(destination)), "l"(source), "r"(bytes), "r"(smem_addr(barrier))
                  : "memory");
 }
+
+__device__ __forceinline__ void bulk_load_hinted(void* destination, const void* source, std::uint32_t bytes,
+                                                 std::uint64_t* barrier, std::uint64_t cache_policy) {
+    asm volatile(
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
+        :
+        : "r"(smem_addr(destination)), "l"(source), "r"(bytes), "r"(smem_addr(barrier)), "l"(cache_policy)
+        : "memory");
+}
+
+template <class Epilogue>
+inline constexpr bool kEpilogueEvictsWeights = [] {
+    if constexpr (requires { Epilogue::kEvictWeights; })
+        return Epilogue::kEvictWeights;
+    else
+        return false;
+}();
 
 __device__ __forceinline__ std::uint32_t lds32(const std::uint8_t* p) {
     return *reinterpret_cast<const std::uint32_t*>(p);
@@ -282,8 +299,8 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
     extern __shared__ __align__(1024) unsigned char shared_bytes[];
     auto& shared = *reinterpret_cast<Storage<S>*>(shared_bytes);
     const int tile_begin = call.pass_tiles[pass];
-    const int tile_end   = call.pass_tiles[pass + 1];
-    const int work       = (tile_end - tile_begin) * kRowBlocks;
+    const int num_tiles  = call.pass_tiles[pass + 1] - tile_begin;
+    const int work       = num_tiles * kRowBlocks;
     if (static_cast<int>(blockIdx.x) >= work) { return; }
     // The 16-byte scale box of the TMA map covers the (2m, 2m + 1) K-tile pair, so an odd k_tile's
     // load is the even one's duplicate. The odd tile instead reads the box from the even tile's
@@ -298,9 +315,14 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
         static_cast<std::uint32_t>(S::kTerms) * S::kBlockTokens * S::kScaleWordsPerRow * 4U;
     // The column-tile-inner work mapping where its weight block is big enough to pay for itself
     // (map_work_unit's comment; the 64 KiB threshold splits Flash-Next's measured 90 KiB gate/up
-    // win from its 45 KiB down loss).
-    constexpr bool kColTileInner = static_cast<std::uint64_t>(kKTiles) * S::kRowGroups * S::kUnitRunBytes >=
-                                   (1ULL << 16);
+    // win from its 45 KiB down loss), or when the epilogue accumulates into an L2-resident output
+    // buffer (DownAccumEpilogue: adjacent CTAs of the same expert then share one weight fetch while
+    // reducing into disjoint tokens).
+    constexpr bool kEvictWeights = kEpilogueEvictsWeights<Epilogue>;
+    constexpr bool kColTileInner =
+        (static_cast<std::uint64_t>(kKTiles) * S::kRowGroups * S::kUnitRunBytes >= (1ULL << 16)) ||
+        kEvictWeights;
+    constexpr bool kRowBlockOuter = (M == Matrix::Down) && kEvictWeights;
 
     if (threadIdx.x == 0) {
 #pragma unroll
@@ -321,11 +343,61 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
                 acquire_staged_tensor_map(scales_map[term]);
             }
 #endif
+            const std::uint64_t weight_policy = kEvictWeights ? l2_evict_first_policy() : 0ULL;
             int it = 0;
+            if constexpr (kRowBlockOuter) {
+                const int rb_init   = static_cast<int>(blockIdx.x) / num_tiles;
+                const int rel_init  = static_cast<int>(blockIdx.x) - rb_init * num_tiles;
+                const int step_rb   = static_cast<int>(gridDim.x) / num_tiles;
+                const int step_rel  = static_cast<int>(gridDim.x) - step_rb * num_tiles;
+                const int step_pack = (step_rb << 16) | step_rel;
+#pragma unroll 1
+                for (int rb_rel = (rb_init << 16) | rel_init; rb_rel < (kRowBlocks << 16);) {
+                    const int row_block = rb_rel >> 16;
+                    const int tile      = tile_begin + (rb_rel & 0xFFFF);
+                    const int job = call.tiles[2 * tile] & 0xFFFF, column = call.tiles[2 * tile + 1];
+                    const int row = call.dispatch.offsets[call.dispatch.jobs[job]] + column;
+                    const std::uint8_t* matrix = call.job_records[job] + Shape::kOffset +
+                                                 static_cast<std::size_t>(row_block) * S::kRowGroups * Shape::kBlocks *
+                                                     kUnitBytes;
+#pragma unroll 1
+                    for (int k_tile = 0; k_tile < kKTiles; ++k_tile, ++it) {
+                        const int stage = it % S::kStages;
+                        const bool skip_scales = kScalesDedupe && (k_tile & 1) != 0;
+                        cta_mbarrier_wait(&shared.empty[stage], 1U ^ ((static_cast<unsigned>(it) / S::kStages) & 1U));
+                        cta_mbarrier_arrive_expect_tx(&shared.full[stage],
+                                                      S::kStageBytes - (skip_scales ? kScaleStageBytes : 0U));
+#pragma unroll
+                        for (int term = 0; term < S::kTerms; ++term) {
+                            detail::nvfp4_tma_load_2d(shared.a_codes[stage][term], codes_map[term],
+                                                      k_tile * S::kCodeRowBytes, row, &shared.full[stage]);
+                            if (!skip_scales) {
+                                detail::nvfp4_tma_load_2d(shared.a_scales[stage][term], scales_map[term],
+                                                          (k_tile / 2) * 16, row, &shared.full[stage]);
+                            }
+                        }
+#pragma unroll
+                        for (int g = 0; g < S::kRowGroups; ++g) {
+                            const void* src = matrix + (static_cast<std::size_t>(g) * Shape::kBlocks +
+                                                        static_cast<std::size_t>(k_tile) * S::kUnitsPerKTile) *
+                                                           kUnitBytes;
+                            if constexpr (kEvictWeights) {
+                                bulk_load_hinted(shared.b_units[stage] + g * S::kUnitRunBytes, src, S::kUnitRunBytes,
+                                                 &shared.full[stage], weight_policy);
+                            } else {
+                                bulk_load(shared.b_units[stage] + g * S::kUnitRunBytes, src, S::kUnitRunBytes,
+                                          &shared.full[stage]);
+                            }
+                        }
+                    }
+                    rb_rel += step_pack;
+                    if ((rb_rel & 0xFFFF) >= num_tiles) { rb_rel += (1 << 16) - num_tiles; }
+                }
+            } else {
 #pragma unroll 1
             for (int w = static_cast<int>(blockIdx.x); w < work; w += static_cast<int>(gridDim.x)) {
                 int tile = 0, row_block = 0;
-                map_work_unit<kColTileInner>(call, tile_begin, tile_end, w, kRowBlocks, tile, row_block);
+                map_work_unit<kColTileInner>(call, tile_begin, tile_begin + num_tiles, w, kRowBlocks, tile, row_block);
                 const int job = call.tiles[2 * tile] & 0xFFFF, column = call.tiles[2 * tile + 1];
                 const int row = call.dispatch.offsets[call.dispatch.jobs[job]] + column;
                 const std::uint8_t* matrix = call.job_records[job] + Shape::kOffset +
@@ -351,13 +423,19 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
                     }
 #pragma unroll
                     for (int g = 0; g < S::kRowGroups; ++g) {
-                        bulk_load(shared.b_units[stage] + g * S::kUnitRunBytes,
-                                  matrix + (static_cast<std::size_t>(g) * Shape::kBlocks +
-                                            static_cast<std::size_t>(k_tile) * S::kUnitsPerKTile) *
-                                               kUnitBytes,
-                                  S::kUnitRunBytes, &shared.full[stage]);
+                        const void* src = matrix + (static_cast<std::size_t>(g) * Shape::kBlocks +
+                                                    static_cast<std::size_t>(k_tile) * S::kUnitsPerKTile) *
+                                                       kUnitBytes;
+                        if constexpr (kEvictWeights) {
+                            bulk_load_hinted(shared.b_units[stage] + g * S::kUnitRunBytes, src, S::kUnitRunBytes,
+                                             &shared.full[stage], weight_policy);
+                        } else {
+                            bulk_load(shared.b_units[stage] + g * S::kUnitRunBytes, src, S::kUnitRunBytes,
+                                      &shared.full[stage]);
+                        }
                     }
                 }
+            }
             }
         }
         return;
@@ -377,10 +455,24 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
     const int sfa_row       = ((lane & 1) << 3) | (lane >> 2);
 
     int it = 0;
+    const int rb_init   = kRowBlockOuter ? (static_cast<int>(blockIdx.x) / num_tiles) : 0;
+    const int rel_init  = kRowBlockOuter ? (static_cast<int>(blockIdx.x) - rb_init * num_tiles) : 0;
+    const int step_rb   = kRowBlockOuter ? (static_cast<int>(gridDim.x) / num_tiles) : 0;
+    const int step_rel  = kRowBlockOuter ? (static_cast<int>(gridDim.x) - step_rb * num_tiles) : 0;
+    const int step_pack = (step_rb << 16) | step_rel;
+    int rb_rel          = (rb_init << 16) | rel_init;
 #pragma unroll 1
-    for (int w = static_cast<int>(blockIdx.x); w < work; w += static_cast<int>(gridDim.x)) {
+    for (int w = static_cast<int>(blockIdx.x); kRowBlockOuter ? (rb_rel < (kRowBlocks << 16)) : (w < work);
+         w += static_cast<int>(gridDim.x)) {
         int tile = 0;
-        map_work_unit<kColTileInner>(call, tile_begin, tile_end, w, kRowBlocks, tile, ctx.row_block);
+        if constexpr (kRowBlockOuter) {
+            ctx.row_block = rb_rel >> 16;
+            tile          = tile_begin + (rb_rel & 0xFFFF);
+            rb_rel += step_pack;
+            if ((rb_rel & 0xFFFF) >= num_tiles) { rb_rel += (1 << 16) - num_tiles; }
+        } else {
+            map_work_unit<kColTileInner>(call, tile_begin, tile_begin + num_tiles, w, kRowBlocks, tile, ctx.row_block);
+        }
         const int job = call.tiles[2 * tile] & 0xFFFF, column = call.tiles[2 * tile + 1];
         ctx.expert    = call.dispatch.jobs[job];
         const int begin = call.dispatch.offsets[ctx.expert];
@@ -511,7 +603,13 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
             if (lane == 0) { cta_mbarrier_arrive(&shared.empty[stage]); }
         }
         // Registers and global memory only, so the producer already fills the next tile's stages.
-        if (S::kTerms > 1 || ctx.col_base < ctx.columns) { epilogue(acc, ctx); }
+        if (S::kTerms > 1 || ctx.col_base < ctx.columns) {
+            if constexpr (requires { epilogue(acc, ctx, call); }) {
+                epilogue(acc, ctx, call);
+            } else {
+                epilogue(acc, ctx);
+            }
+        }
     }
 }
 
@@ -622,6 +720,74 @@ struct DownEpilogue {
                     const std::uint32_t y0 = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half], alpha));
                     const std::uint32_t y1 = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half + 1], alpha));
                     *reinterpret_cast<std::uint32_t*>(out + tile_row(ctx.warp_n, r, ctx.tig)) = y0 | (y1 << 16);
+                }
+            }
+        }
+    }
+};
+
+// Coalesced 64-byte weighted BF16x2 scatter-accumulate directly into L2-resident [G::kHidden, T]
+// for prefill (warp-shuffles 8 tokens x 4 pairs into half-warp 16-pair = 64B cache-line reductions).
+// Reads all pointers from `call` (already in constant memory) to avoid extra parameter registers
+// and keep grouped_kernel at zero stack spills.
+template <class G = FlashNextExperts, bool HasRowScale = false>
+struct DownAccumEpilogue {
+    static constexpr bool kEvictWeights = true;
+
+    template <int T>
+    __device__ __forceinline__ void operator()(float (&acc)[T][Schedule::kMmaRows][4], const TileContext& ctx,
+                                               const Call& call) const {
+        using S               = Schedule;
+        static_assert(S::kMmaRows == 4, "coalesced bf16x2 warp-shuffle accum assumes 4 mma_n rows/warp");
+        const float alpha     = call.scales[ctx.expert].alpha_down;
+        const int lane        = (ctx.group << 2) | ctx.tig;
+        const int half_lane   = lane & 15;
+        const int target_r    = half_lane >> 2;
+        const int target_t    = half_lane & 3;
+        const int g_offset    = lane >> 4;
+        const int row_base    = ctx.row_block * S::kBlockRows + 32 * ctx.warp_n;
+        auto* const acc_out   = static_cast<__nv_bfloat16*>(call.fused_combine_bf16);
+        const int top_k       = call.top_k;
+#pragma unroll
+        for (int m = 0; m < T; ++m) {
+            if (m >= ctx.live_tiles) { break; }
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int col_self = ctx.col_base + m * 16 + ctx.group + 8 * half;
+                const bool live    = col_self < ctx.columns;
+                const int entry_s  = live ? call.dispatch.entries[ctx.first + col_self] : -1;
+                const float rw_s   = live ? call.routing_weights[entry_s] : 0.0F;
+                const float sw_s = HasRowScale
+                                       ? (live ? rw_s * alpha * call.h_row_scale[ctx.first + col_self] : 0.0F)
+                                       : (rw_s * alpha);
+                const int tok_s    = (live && rw_s != 0.0F) ? (entry_s / top_k) : -1;
+                unsigned p[4];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const __nv_bfloat162 v =
+                        __floats2bfloat162_rn(acc[m][r][2 * half] * sw_s, acc[m][r][2 * half + 1] * sw_s);
+                    p[r] = *reinterpret_cast<const unsigned*>(&v);
+                }
+#pragma unroll 1
+                for (int g_pair = 0; g_pair < 8; g_pair += 2) {
+                    const int src_g    = g_pair + g_offset;
+                    const int src_lane = (src_g << 2) | target_t;
+                    const int tok      = __shfl_sync(0xFFFFFFFFU, tok_s, src_g << 2);
+                    unsigned u         = __shfl_sync(0xFFFFFFFFU, p[0], src_lane);
+                    const unsigned t1  = __shfl_sync(0xFFFFFFFFU, p[1], src_lane);
+                    if (target_r == 1) { u = t1; }
+                    const unsigned t2  = __shfl_sync(0xFFFFFFFFU, p[2], src_lane);
+                    if (target_r == 2) { u = t2; }
+                    const unsigned t3  = __shfl_sync(0xFFFFFFFFU, p[3], src_lane);
+                    if (target_r == 3) { u = t3; }
+                    if (tok >= 0) {
+                        auto* dst = reinterpret_cast<__nv_bfloat162*>(
+                            acc_out + static_cast<std::size_t>(tok) * G::kHidden + row_base);
+                        asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;"
+                                     :
+                                     : "l"(dst + half_lane), "r"(u)
+                                     : "memory");
+                    }
                 }
             }
         }

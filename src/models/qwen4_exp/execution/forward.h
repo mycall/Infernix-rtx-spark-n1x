@@ -25,9 +25,20 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
+namespace infernix::ops {
+struct ScreenedHeadCounters;
+struct ScreenedHeadPolicy;
+}
+
 namespace infernix::models::qwen4_exp::execution {
+
+struct ScreenedHeadStats {
+    ops::ScreenedHeadCounters* counters = nullptr; // [0] proposal_head, [1] lm_head
+    float* audit_logits                 = nullptr; // [max_head_rows, kScreenedHeadMaxColumns] when auditing
+};
 
 // Columns of one MTP call inside a prefill chunk (bounds the drafter's share of the workspace);
 // the Program stages the chunk's RoPE positions per sub-chunk of this many cells.
@@ -298,7 +309,7 @@ class Forward {
 public:
     Forward(const Parameters& parameters, DeviceContext& device, WorkspaceArena& work,
             ForwardState state, ForwardKV kv, ForwardExperts experts, std::int32_t max_context,
-            ForwardFastPaths fast_paths);
+            ForwardFastPaths fast_paths, ScreenedHeadStats screened_stats = {});
     ~Forward();
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -319,7 +330,7 @@ public:
     void embed(const ForwardBatch& batch, Tensor& residual);
     void layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap = nullptr,
                const Tensor* pre_norm = nullptr, const Tensor* next_norm_weight = nullptr,
-               Tensor* next_norm_out = nullptr);
+               Tensor* next_norm_out = nullptr, Tensor* residual_fp8_scale = nullptr);
     // layer() in two halves, for a walk whose MoE runs once over several chunks' columns (every
     // step of both halves acts column by column, so the outputs are layer()'s bit for bit).
     // layer_mixer runs everything before the MoE and writes its input xm (BF16 [H, T]) and its
@@ -330,12 +341,14 @@ public:
     void layer_moe(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xm, const Tensor& inject,
                    Tensor& residual, std::int32_t route_columns);
     void finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits);
-    // DFlash2: when `layer` is one of the drafter's target layers, the stream mean of its completed
-    // residual columns (BF16 [S*H, n]) into that tap's rows of `features` (BF16 [taps * H, n], any
-    // column pitch); layer() applies it to ForwardBatch::draft_features, a layer walk to its spans.
+    // Non-causal DFlash2: when `layer` is one of the drafter's target layers, the stream mean of its
+    // completed residual columns (BF16 [S*H, n]) into that tap's rows of `features` (BF16
+    // [taps * H, n], any column pitch); layer() applies it to ForwardBatch::draft_features, a layer
+    // walk to its spans.
     void capture_draft_features(std::uint32_t layer, const Tensor& residual, const Tensor& features);
-    // Causal DFlash2 (is_causal=true): captures `xa` (the attention hyper-connection mix output) at
-    // layer `tap + 1` into that tap's rows of `features` (trailing `features.ne[1]` columns).
+    // Causal DFlash2 and DSpark16: captures `xa` (the attention hyper-connection mix output) at
+    // layer `tap + 1` (DFlash2) or `tap` (DSpark16 `target_capture_layer_ids`) into that tap's
+    // rows of `features` (trailing `features.ne[1]` columns).
     void capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, const Tensor& features);
     // Workspace of one layer_moe call over `columns` columns, with the W4A16 experts' wide route
     // `wide_a16` (the expert-a4-residual layout is larger: Forward::moe carves it when selected).
@@ -412,7 +425,7 @@ private:
     // The attention half's inject (y with its coefficients `pending`) into the residual, then the MLP
     // half's mix. `inject` receives the MLP half's coefficients and must not be `pending`.
     Tensor inject_mix(const HyperConnectionParameters& p, const Tensor& y, const Tensor& pending, Tensor& residual,
-                      Tensor* inject, Tensor* into = nullptr);
+                      Tensor* inject, Tensor* into = nullptr, Tensor* residual_fp8_scale = nullptr);
     // The layer's token mixer (GDN or QSA attention) over its mixed input.
     Tensor mixer(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xa);
     Tensor gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch);
@@ -445,9 +458,10 @@ private:
                const ForwardBatch* batch = nullptr, std::int32_t route_columns = -1, const Tensor* inject = nullptr,
                Tensor* residual = nullptr, const Tensor* stream_mean = nullptr,
                std::int32_t stream_mean_first_column = 0, const Tensor* next_norm_weight = nullptr,
-               Tensor* next_norm_out = nullptr);
+               Tensor* next_norm_out = nullptr, Tensor* residual_fp8_scale = nullptr);
     void wait_layer(const ForwardBatch& batch, std::size_t entry);
     void mtp_block(const MtpCall& call, const Tensor& residual);
+    [[nodiscard]] ops::ScreenedHeadPolicy screened_policy(bool proposal, const Tensor& x, cudaStream_t s);
     // The dense projections' route flags for the current call: ForwardFastPaths::prefill_routes
     // (ggml-bf16-prefill, f16-accumulate-prefill, --a8-activations' prefill routes) only in eager calls
     // (prefill chunks, forced tokens), so decode and verification rounds keep their routes whatever their
@@ -465,8 +479,8 @@ private:
     // The selected fast paths (program/fast_paths.h); all off on the exact route.
     ForwardFastPaths fast_;
     ops::PreparedRope rope_; // the text rotation (YaRN-scaled when the factor is above 1)
-    std::vector<std::uint32_t> draft_taps_; // the DFlash2 drafter's target layers (empty without it)
-    bool draft_taps_from_attn_mix_ = false; // true when DFlash2 captures attn_hc mix output at tap + 1
+    std::vector<std::uint32_t> draft_taps_; // the drafter's target layers (empty without it)
+    bool draft_taps_from_attn_mix_      = false; // true when capturing attn_hc mix output xa
     // INFERNIX_TMP_ACTIVATION_SCAN (activation_scan.h): null when off; the layer mixer() last entered.
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;
@@ -484,6 +498,11 @@ private:
     std::vector<std::int32_t> guess_columns_;
     // The CPU-served and streamed experts of gated calls (diagnostics).
     std::uint64_t split_cpu_experts_ = 0, split_streamed_experts_ = 0;
+    // Borrowed Program-owned per-head selection counters and optional exact audit buffer.
+    ScreenedHeadStats screened_stats_;
+    // Pre-packed FP8 E4M3 HC mixer weights when hc-i8-residual is enabled (~338 MiB).
+    std::vector<DeviceBuffer> hc_fp8_buffers_;
+    std::unordered_map<const Weight*, const std::uint8_t*> hc_fp8_map_;
 
 public:
     struct SplitStats {

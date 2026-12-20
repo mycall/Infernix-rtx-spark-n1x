@@ -1,4 +1,5 @@
 #include "core/weight.h"
+#include "infernix/ops/gated_rmsnorm.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/rg16_linear.h"
 
@@ -7,6 +8,7 @@
 #include "ops/linear/f16acc/f16acc_plan.h"
 #include "ops/linear/fp8/fp8_a8_plan.h"
 #include "ops/linear/fp8/fp8_dispatch.h"
+#include "ops/linear/mxfp6/mxfp6_dispatch.h"
 #include "ops/linear/mxfp8/mxfp8_dispatch.h"
 #include "ops/linear/mxfp8/mxfp8_format.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
@@ -121,6 +123,10 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
     case QType::FP8_E4M3FN_G32_E8M0:
         detail::mxfp8_dispatch(x, w, out, policy, routes, workspace, stream);
         return;
+    case QType::MXFP6_E3M2_G32_E8M0:
+    case QType::MXFP6_E2M3_G32_E8M0:
+        detail::mxfp6_dispatch(x, w, out, policy, routes, workspace, stream);
+        return;
     case QType::NVFP4_MUL:
         // A dense nvfp4_rg16_v1 matrix (the 122B head, FP4-Local's vision MLP and merger): the
         // canonical W4A16 projection (exact sums), every policy.
@@ -140,7 +146,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
 bool linear_fp32_output(QType qtype) noexcept {
     return qtype == QType::Q6_G64_FP16 || qtype == QType::Q8_G32_FP16 || qtype == QType::BF16 ||
            qtype == QType::BF16_P12 || qtype == QType::FP8_E4M3FN_ROW_BF16 ||
-           qtype == QType::FP8_E4M3FN_ROW_F32 || qtype == QType::NVFP4_MUL;
+           qtype == QType::FP8_E4M3FN_ROW_F32 || qtype == QType::NVFP4_MUL || is_mxfp6(qtype);
 }
 
 bool linear_column_invariant_route(QType qtype, std::int32_t output_rows,
@@ -152,6 +158,7 @@ bool linear_column_invariant_route(QType qtype, std::int32_t output_rows,
     // nvfp4_rg16_v1 sums exactly: every route is column-invariant.
     if (qtype == QType::NVFP4_MUL) { return true; }
     if (qtype == QType::BF16_P12) { return true; }
+    if (is_mxfp6(qtype)) { return true; }
     return false;
 }
 
@@ -164,6 +171,10 @@ std::size_t linear_fp8_a8_pair_block32_workspace_bytes(std::int32_t input_rows, 
 }
 
 std::size_t linear_mxfp8_a8_workspace_bytes(std::int32_t input_rows, std::int32_t tokens) {
+    return detail::fp8_a8_block32_workspace_capacity_bytes(tokens, input_rows);
+}
+
+std::size_t linear_mxfp6_a8_workspace_bytes(std::int32_t input_rows, std::int32_t tokens) {
     return detail::fp8_a8_block32_workspace_capacity_bytes(tokens, input_rows);
 }
 
@@ -196,17 +207,15 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     case QType::Q8_G32_FP16:
         (void)detail::select_q8_launch(output_rows, input_rows, min_tokens, policy, LinearRoutes::Exact);
         (void)detail::select_q8_launch(output_rows, input_rows, max_tokens, policy, LinearRoutes::Exact);
-        // The query does not see the route flags: the f16-accumulate route's encoded activation wherever
-        // the interval reaches it, and the W8A8 prefill route's encoded batch wherever its policy and
-        // the interval reach it (the larger of the two; only one runs per call).
+        // The query does not see the route flags: the f16-accumulate route's encoded activation and
+        // the W8A8 prefill route's encoded batch wherever the interval reaches them (the larger of
+        // the two; only one runs per call).
         if (column_invariant(policy)) { return 0; }
         {
             const std::size_t f16acc =
                 detail::q8_f16acc_workspace_capacity_bytes(output_rows, input_rows, max_tokens);
-            const std::size_t a8 = allows_a8(policy)
-                                       ? detail::q8_a8_workspace_capacity_bytes(
-                                             output_rows, input_rows, max_tokens)
-                                       : 0;
+            const std::size_t a8 =
+                detail::q8_a8_workspace_capacity_bytes(output_rows, input_rows, max_tokens);
             return f16acc > a8 ? f16acc : a8;
         }
     case QType::BF16:
@@ -224,6 +233,9 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
                                                            min_tokens, max_tokens);
     case QType::FP8_E4M3FN_G32_E8M0:
         return detail::mxfp8_linear_workspace_capacity_bytes(output_rows, input_rows, policy, min_tokens, max_tokens);
+    case QType::MXFP6_E3M2_G32_E8M0:
+    case QType::MXFP6_E2M3_G32_E8M0:
+        return detail::mxfp6_linear_workspace_capacity_bytes(output_rows, input_rows, policy, min_tokens, max_tokens);
     case QType::NVFP4_MUL:
         // The encoded activations grow with the columns.
         return rg16_linear_workspace_bytes(output_rows, input_rows, max_tokens);
@@ -285,10 +297,12 @@ void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, Li
     detail::QsaGroupParts out{};
     for (std::int32_t i = 0; i < kQsaGroupSegments; ++i) { out.data[i] = static_cast<__nv_bfloat16*>(parts[i]->data); }
     if (w.qtype == QType::Q8_G32_FP16) {
+        const LinearRoutes effective_routes =
+            allows_a8(policy) ? (routes | LinearRoutes::Q8A8) : routes;
         if (w.n == 9856 && w.k == 2048) {
-            detail::q8_qsa_group_n9856_k2048(x, w, out, routes, &workspace, stream);
+            detail::q8_qsa_group_n9856_k2048(x, w, out, effective_routes, &workspace, stream);
         } else {
-            detail::q8_qsa_group(x, w, out, routes, &workspace, stream);
+            detail::q8_qsa_group(x, w, out, effective_routes, &workspace, stream);
         }
     } else {
         (void)detail::validate_mxfp8_weight(w, "linear_qsa_group");
@@ -300,6 +314,20 @@ void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, Li
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
     dispatch_linear(x, w, out, LinearPolicy::A16Only, LinearRoutes::Exact, nullptr, stream);
+}
+
+bool linear_gated_rmsnorm_supported(const Weight& w, const Tensor& norm_weight,
+                                    std::int32_t head_dim, LinearPolicy policy,
+                                    LinearRoutes routes, std::int32_t columns) noexcept {
+    return detail::nvfp4_gated_rmsnorm_supported(w, norm_weight, head_dim, policy, routes, columns);
+}
+
+void linear_gated_rmsnorm(const Tensor& x, const Tensor& z, const Tensor& norm_weight,
+                          std::int32_t head_dim, RmsGate gate, float eps, const Weight& w,
+                          Tensor& out, LinearPolicy policy, WorkspaceArena& workspace,
+                          cudaStream_t stream, LinearRoutes routes) {
+    detail::nvfp4_gated_rmsnorm_dispatch(x, z, norm_weight, head_dim, gate == RmsGate::Sigmoid, eps,
+                                         w, out, policy, &workspace, stream, routes);
 }
 
 } // namespace infernix::ops

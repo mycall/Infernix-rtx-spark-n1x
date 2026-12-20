@@ -52,6 +52,7 @@ using Q8N248320K5120 = Q8LinearGeometry<248320, 5120>;
 [[nodiscard]] Q8Launch select_q8_n10240_k5120(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n12288_k2048(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n9856_k2048(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n9856_k2048_fast(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n12288_k2560(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n14336_k5120(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n16384_k2560(std::int32_t tokens);
@@ -93,6 +94,7 @@ void launch_q8_n16384_k2560_conv_snapshot(const Tensor& x, const Weight& weight,
                                           const Tensor& snapshot_base_slots, Tensor& query,
                                           Tensor& key, Tensor& value, Tensor& z, LinearRoutes routes,
                                           cudaStream_t stream);
+[[nodiscard]] Q8Launch select_q8_n260_k8192(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n324_k10240(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n320_k10240(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n10240_k320(std::int32_t tokens);

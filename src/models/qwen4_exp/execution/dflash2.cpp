@@ -17,6 +17,7 @@
 #include "infernix/ops/rmsnorm_pack_tail.h"
 #include "infernix/ops/rmsnorm_rope.h"
 #include "infernix/ops/screened_head.h"
+#include "infernix/ops/tiered_lm_head.h"
 #include "infernix/ops/sliding_window_attention.h"
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/top_logprobs.h"
@@ -24,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -38,6 +40,23 @@ constexpr ops::ScreenedHeadPolicy kScreenedHeadPolicy{.margin = 5.0F, .rescored 
 
 void project(const Tensor& x, const LinearParameters& p, Tensor& out, WorkspaceArena& work, cudaStream_t s) {
     ops::linear(x, p.weight, out, p.policy, work, s);
+}
+
+// Optional 0-TV lossless proposal-temperature cap (T_draft = min(T_target, cap)): sharpens the
+// DFlash2 candidate-selector proposal law at higher sampling temperatures while passing the exact
+// sharpened proposal_q to sparse rejection/block verification so the target law is unchanged.
+// Off by default (0.0F) so calibrated Q8 drafters match T_target on general prose; set
+// INFERNIX_DRAFT_TEMP_CAP (e.g. 0.30-0.50) to opt in on coding workloads.
+float draft_temp_cap() {
+    static const float cap = []() {
+        const char* raw = std::getenv("INFERNIX_DRAFT_TEMP_CAP");
+        if (raw == nullptr || *raw == '\0') { return 0.0F; }
+        char* end       = nullptr;
+        const float val = std::strtof(raw, &end);
+        if (end == raw || !std::isfinite(val)) { return 0.0F; }
+        return val > 0.0F ? val : 0.0F;
+    }();
+    return cap;
 }
 
 // Token rows: BF16, or a GGUF import's IQ4_XS rows decoded exactly (as Forward embeds them).
@@ -60,9 +79,11 @@ void require_q8(const Weight& weight, const char* name) {
 } // namespace
 
 DFlash2::DFlash2(const Parameters& parameters, const DFlash2Config& config, ProposalHead head, DeviceContext& device,
-                 WorkspaceArena& work, std::vector<CyclicKVCacheLayerView> ring, std::uint32_t max_context)
+                 WorkspaceArena& work, std::vector<CyclicKVCacheLayerView> ring, std::uint32_t max_context,
+                 ops::ScreenedHeadCounters* proposal_counters, float* audit_logits)
     : parameters_(parameters), p_(parameters.dflash2.value()), config_(config), text_(parameters.model.config().text),
-      head_(head), device_(device), work_(work), ring_(std::move(ring)), max_context_(max_context) {
+      head_(head), device_(device), work_(work), ring_(std::move(ring)), max_context_(max_context),
+      proposal_counters_(proposal_counters), audit_logits_(audit_logits) {
     if (ring_.size() != config_.layers || p_.layers.size() != config_.layers) {
         throw std::invalid_argument("Qwen4Exp DFlash2: one context ring layer per drafter layer");
     }
@@ -133,11 +154,26 @@ void DFlash2::head_candidates(const Tensor& hidden, Tensor& ids, Tensor& scores)
             Tensor h_slice           = hidden.slice(1, c0, chunk);
             Tensor id_slice          = ids.slice(1, c0, chunk);
             Tensor sc_slice          = scores.slice(1, c0, chunk);
-            ops::screened_head_top(h_slice, head.rows->weight, *head.screen, rows, kScreenedHeadPolicy, id_slice,
+            ops::ScreenedHeadPolicy policy = kScreenedHeadPolicy;
+            policy.counters                = proposal_counters_;
+            if (audit_logits_ != nullptr) {
+                Tensor exact(audit_logits_, DType::FP32, {rows, chunk});
+                ops::projection_fp32(h_slice, head.rows->weight, exact, s);
+                policy.audit_exact_logits = static_cast<const float*>(exact.data);
+            }
+            ops::screened_head_top(h_slice, head.rows->weight, *head.screen, rows, policy, id_slice,
                                    sc_slice, unmapped, unmapped, work_, s);
         }
         Tensor flat = ids.view({kCandidates * columns});
         ops::proposal_remap_token_ids(flat, static_cast<const std::int32_t*>(head.token_ids.data), rows, s);
+        return;
+    }
+    if (head_ != ProposalHead::Optimized && parameters_.output_head_tiered && parameters_.output_head_tiered->valid() &&
+        columns <= ops::kScreenedHeadMaxColumns) {
+        const Weight empty_q8{};
+        const Weight& q8_w   = parameters_.output_head_q8 ? parameters_.output_head_q8->weight : empty_q8;
+        const Tensor& bf16_w = parameters_.output_head_q8 ? Tensor{} : parameters_.output_head;
+        ops::tiered_lm_head_topk(hidden, bf16_w, q8_w, *parameters_.output_head_tiered, ids, scores, work_, s);
         return;
     }
     if (config_.fused_head) {
@@ -276,7 +312,8 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
     ops::candidate_selector_path(candidates, scores.view({kCandidates, K, B}),
                                  projected.view({dim(config_.selector_rank), K, B}), call.anchors,
                                  p_.predecessor_codebook, p_.successor_codebook, call.frontiers, call.configs, drafts, q,
-                                 confidence.data != nullptr ? &confidence : nullptr, work_, s);
+                                 confidence.data != nullptr ? &confidence : nullptr, work_, s, 0.0F, false,
+                                 draft_temp_cap());
 }
 
 std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config& config, std::int32_t max_batch,
@@ -330,6 +367,9 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
     } else {
         head = static_cast<std::size_t>(config.head_rows) * masks * 4 + kSlack +
                (config.ggml_head ? ops::ggml_linear_workspace_bytes(dim(H), dim(masks)) : 0);
+    }
+    if (masks <= static_cast<std::size_t>(ops::kScreenedHeadMaxColumns)) {
+        head = std::max(head, ops::tiered_lm_head_workspace_bytes(dim(masks)) + 64U * masks * 8U + masks * 4U + 4096U);
     }
     std::size_t selector = ops::candidate_selector_path_workspace_capacity_bytes(1, max_width - 1, 1, max_batch);
     for (const QType format : {kQ8, QType::BF16}) {

@@ -10,6 +10,8 @@
 #include "core/round_clock.h"
 #include "core/device.h"
 #include "core/gdn_replay_records.h"
+#include "core/temporary_switches.h"
+#include "runtime/contract/sampling.h"
 #include "core/layout.h"
 #include "core/link_probe.h"
 #include "core/linear_attention_state.h"
@@ -24,6 +26,7 @@
 #include "models/qwen4_exp/execution/dflash2.h"
 #include "models/qwen4_exp/execution/forward.h"
 #include "runtime/speculative/draft_length.h"
+#include "runtime/speculative/gamma_downshift.h"
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/frontend/ngram_hash.h"
 #include "models/qwen4_exp/expert_offload.h"
@@ -70,6 +73,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -558,6 +562,10 @@ inline ops::SamplingConfig translate(const ResolvedSamplingParameters& s) {
     out.min_p             = s.min_p;
     out.presence_penalty  = s.presence_penalty;
     out.frequency_penalty = s.frequency_penalty;
+    out.dry_multiplier    = s.dry_multiplier;
+    out.dry_base          = s.dry_base;
+    out.dry_allowed_length = s.dry_allowed_length;
+    out.dry_penalty_last_n = s.dry_penalty_last_n;
     out.seed              = s.seed;
     return out;
 }
@@ -586,12 +594,19 @@ struct ResumeStateImpl {
     std::uint64_t mtp_policy_rounds = 0;
     MtpCumulative mtp_cumulative;
     runtime::speculative::DraftCalibration dflash_calibration; // DFlash2: acceptance by selector-probability decile
+    runtime::speculative::GammaDownshift gamma_downshift;      // hysteresis verify-width downshift (opt-in)
     std::array<double, 8> ngram_accept{}; // the n-gram copies' acceptance per confidence bucket (0..7)
     std::vector<ConstrainedDraw> constraint_trace;
     ExpertResidency::Stats cache_at_admission;
     std::uint64_t cpu_served_at_admission = 0;
     NgramVolume::Counters ngram;
     GateTraffic gate;
+};
+
+struct SampleCall {
+    bool compact         = false;
+    bool prestaged       = false;
+    bool any_branch_gate = false;
 };
 
 class ProgramImpl {
@@ -661,6 +676,8 @@ public:
         // DFlash2 (--draft-tokens auto): a draft's acceptance (given the earlier ones') by its
         // selector probability's decile.
         runtime::speculative::DraftCalibration dflash_calibration;
+        // Hysteresis verify-width downshift for fixed-width single-sequence DFlash2.
+        runtime::speculative::GammaDownshift gamma_downshift;
         // Conditional acceptance of an n-gram copy position by multi-feature confidence bucket
         // (0..6 standalone SAM length/occurrences/recency, 7 neural-stitched SAM).
         std::array<double, 8> ngram_accept{};
@@ -686,9 +703,9 @@ public:
                                         std::to_string(c.context_ceiling()) +
                                         " positions of the model (native positions x the YaRN factor)");
         }
-        if (o.ngram_draft_tokens > 31 ||
+        if (o.ngram_draft_tokens > 63 ||
             (o.ngram_draft_tokens > 0 && (o.ngram_min_match < 4 || o.ngram_min_match > 64))) {
-            throw std::invalid_argument("Qwen4Exp: n-gram drafts must be 0..31 with a minimum match of 4..64");
+            throw std::invalid_argument("Qwen4Exp: n-gram drafts must be 0..63 with a minimum match of 4..64");
         }
         if (config.mtp && (o.mtp_draft_tokens == 0 || o.mtp_draft_tokens > 7)) {
             throw std::invalid_argument("Qwen4Exp: MTP needs 1..7 draft tokens");
@@ -972,7 +989,8 @@ public:
                (static_cast<std::size_t>(c.ple.ngram.ngram_size) + 2ULL * heads) * sizeof(std::uint64_t) +
                (o.ngram_table && o.ngram_table->fp8_scale ? sizeof(std::uint16_t) : 0) +
                (o.ngram_table && o.ngram_table->nvfp4_scale ? sizeof(std::uint32_t) : 0) + constraint_bytes(lanes, W) +
-               grammar_mask_bytes(d.token_domain, lanes, W) + d.score_residuals + d.score_logits + d.score_logits16 +
+               grammar_mask_bytes(d.token_domain, lanes, W) + dry_bytes(d.token_domain, lanes) +
+               d.score_residuals + d.score_logits + d.score_logits16 +
                d.score_io;
         b.residency            = ExpertResidency::table_bytes(expert_layout(c), d.columns);
         b.expert_record_stride = d.record_stride;
@@ -1092,6 +1110,9 @@ public:
             if (ops::has_route(o.fast_paths.prefill_routes, ops::LinearRoutes::Mxfp8A8)) {
                 bytes += ops::linear_mxfp8_a8_workspace_bytes(dim(k), std::max(columns, lanes * W));
             }
+            if (ops::has_route(o.fast_paths.prefill_routes, ops::LinearRoutes::Mxfp6A8)) {
+                bytes += ops::linear_mxfp6_a8_workspace_bytes(dim(k), std::max(columns, lanes * W));
+            }
         }
         if (W > 1) {
             std::size_t accept =
@@ -1138,8 +1159,27 @@ public:
         }
     }
 
-    static void allocate(DeviceBuffer& buffer, std::size_t bytes, std::uint64_t& tally) {
-        buffer = DeviceBuffer(bytes);
+    // The Program's device buffers carve from these blocks, so the driver's 2 MiB page rounding is
+    // paid once per block instead of once per buffer (DeviceBuffer::borrowed views of the blocks).
+    // Declared before the buffer members: the views must die before the blocks that own the memory.
+    static constexpr std::size_t kProgramBlockBytes = 2ULL << 20;
+    std::vector<DeviceArena> blocks_;
+
+    void allocate(DeviceBuffer& buffer, std::size_t bytes, std::uint64_t& tally) {
+        if (bytes != 0) {
+            for (auto it = blocks_.rbegin(); it != blocks_.rend() && !buffer.p; ++it) {
+                try {
+                    buffer = DeviceBuffer::borrowed(it->alloc_bytes(bytes));
+                } catch (const std::bad_alloc&) {
+                    continue;
+                }
+            }
+            while (!buffer.p) {
+                const std::size_t chunk = std::max(bytes, kProgramBlockBytes);
+                blocks_.emplace_back(chunk);
+                buffer = DeviceBuffer::borrowed(blocks_.back().alloc_bytes(bytes));
+            }
+        }
         tally += bytes;
     }
 
@@ -1179,7 +1219,7 @@ public:
         r_             = dim(c_.qsa.compress_ratio);
         draft_min_logprob_ = options_.draft_min_p > 0.0 ? std::log(options_.draft_min_p)
                                                         : -std::numeric_limits<double>::infinity();
-        dflash2_rows_ = static_cast<std::int32_t>(temporary_switches::integer("INFERNIX_TMP_DFLASH2_ROWS", 4, 2, 8));
+        dflash2_rows_ = static_cast<std::int32_t>(temporary_switches::integer("INFERNIX_TMP_DFLASH2_ROWS", 8, 2, 8));
         // TEMPORARY (INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0): the A/B arm that keeps the approximate screened head
         // on the reasoning -> content boundary (the behaviour before 2026-12-04).
         screened_turn_boundary_ =
@@ -1200,8 +1240,9 @@ public:
         dflash_process_calibration_.reset();
         dflash_sampled_process_calibration_.reset_sampled();
         screened_head_ = options_.screened_lm_head;
-        if (screened_head_ && !parameters_.output_head_screen) {
-            throw std::logic_error("Qwen4Exp: screened-lm-head needs the LM head's bound screen");
+        if (screened_head_ && !parameters_.output_head_screen &&
+            !(parameters_.output_head_tiered && parameters_.output_head_tiered->valid())) {
+            throw std::logic_error("Qwen4Exp: screened-lm-head needs the LM head's bound screen or tiered index");
         }
         if (options_.ngram_draft_tokens > 0 && max_width_ > 1 &&
             !options_.gumbel_sampling && options_.pair_speculation && !c_.lossless) {
@@ -1333,6 +1374,14 @@ public:
         constraint_pinned_ = PinnedHostBuffer(constraint_bytes(lanes, max_width_));
         allocate(grammar_masks_, grammar_mask_bytes(token_domain_, lanes, max_width_), allocated);
         grammar_host_ = PinnedHostBuffer(grammar_mask_bytes(token_domain_, lanes, max_width_));
+        dry_stride_   = dry_stride(token_domain_);
+        allocate(dry_list_, dry_bytes(token_domain_, lanes), allocated);
+        dry_host_ = PinnedHostBuffer(dry_bytes(token_domain_, lanes));
+        dry_memo_epoch_.assign(kMaximumConcurrency, 0);
+        dry_memo_size_.assign(kMaximumConcurrency, 0);
+        dry_memo_valid_.assign(kMaximumConcurrency, 0);
+        dry_scratch_.seen_stamp.assign(static_cast<std::size_t>(token_domain_), 0U);
+        dry_out_.reserve(256);
         if (options_.causal_scoring) {
             allocate(score_residuals_, plan_.score_residuals, allocated);
             allocate(score_logits_, plan_.score_logits, allocated);
@@ -1401,6 +1450,15 @@ public:
         wide_work_     = plan_.wide_work;
         work_          = std::make_unique<WorkspaceArena>(work_capacity_);
         allocated += work_capacity_;
+
+        // CU1b A/B: the layer-stepped prefill's private io copy and shared residual.
+        step_layers_ = static_cast<std::int32_t>(options_.prefill_layer_steps);
+        if (step_layers_ > 0) {
+            step_layers_ = std::min<std::int32_t>(step_layers_, static_cast<std::int32_t>(c_.num_hidden_layers));
+            step_io_bytes_ = io_layout_.bytes;
+            step_residual_bytes_ = static_cast<std::size_t>(width_) * static_cast<std::size_t>(chunk_) * 2;
+            step_area_ = std::make_unique<DeviceBuffer>(step_io_bytes_ + step_residual_bytes_);
+        }
 
         // The promotions' copy sources: the banks where the device reads them (cudaMemcpyBatchAsync
         // faults on a registered block's host address where the device maps it elsewhere: WDDM).
@@ -1471,6 +1529,30 @@ public:
             }
             experts.split_stream = overlap_.split_stream;
             experts.split_events = overlap_.split_events;
+        }
+        // Screened-head diagnostics and optional exact-head audit buffer (allocated before
+        // size_expert_frames so the VRAM budget accounts for the audit buffer on offloaded runs).
+        screened_head_audit_ = temporary_switches::flag("INFERNIX_TMP_SCREENED_HEAD_AUDIT");
+        if (parameters_.draft_head.screen.has_value() || parameters_.output_head_screen.has_value() ||
+            parameters_.output_head_tiered.has_value()) {
+            screened_counters_ = DeviceBuffer(2 * sizeof(ops::ScreenedHeadCounters));
+            screened_counters_.fill(0);
+            CUDA_CHECK(cudaEventCreateWithFlags(&screened_stats_ready_, cudaEventDisableTiming));
+            std::memset(screened_stats_host_.data(), 0, 2 * sizeof(ops::ScreenedHeadCounters));
+            screened_reported_ = Clock::now();
+            if (screened_head_audit_) {
+                std::int32_t max_rows = 0;
+                if (parameters_.draft_head.screen.has_value() && parameters_.draft_head.rows.has_value()) {
+                    max_rows = std::max(max_rows, parameters_.draft_head.rows->weight.n);
+                }
+                if (parameters_.output_head_screen.has_value() || parameters_.output_head_tiered.has_value()) {
+                    max_rows = std::max(max_rows, dim(c_.vocab_size));
+                }
+                if (max_rows > 0) {
+                    screened_audit_logits_ = DeviceBuffer(static_cast<std::size_t>(max_rows) *
+                                                          ops::kScreenedHeadMaxColumns * sizeof(float));
+                }
+            }
         }
         // The prefill chunk the expert cache can lend a wide workspace for, from the frames the
         // cache will start with (sized below with the same demand); before the SSD tier, whose
@@ -1838,8 +1920,11 @@ public:
                                 .ngram_draft_tokens = options_.ngram_draft_tokens,
                                 .prefill_chunk      = static_cast<std::uint32_t>(chunk_)});
         }
-        forward_ = std::make_unique<execution::Forward>(parameters_, device_, *work_, std::move(state), std::move(kv),
-                                                        std::move(experts), dim(options_.max_context), options_.fast_paths);
+        forward_ = std::make_unique<execution::Forward>(
+            parameters_, device_, *work_, std::move(state), std::move(kv), std::move(experts),
+            dim(options_.max_context), options_.fast_paths,
+            execution::ScreenedHeadStats{static_cast<ops::ScreenedHeadCounters*>(screened_counters_.p),
+                                         static_cast<float*>(screened_audit_logits_.p)});
         if (dflash2_) { create_dflash2_drafter(); }
         capture_graph_set();
         device_.synchronize();
@@ -2129,6 +2214,7 @@ public:
         lane.dflash_calibration = (sampled_dflash_drafts_ && lane.sampling.temperature > 0.0F)
                                       ? dflash_sampled_process_calibration_
                                       : dflash_process_calibration_;
+        lane.gamma_downshift.reset(runtime::speculative::GammaDownshiftConfig::for_block8());
         lane.mtp_cumulative.reset((sampled_drafts_ && lane.sampling.temperature > 0.0F) ? kMtpSampledCumulativeBase
                                                                                        : kMtpCumulativeBase);
         if (lane.sampling.temperature > 0.0F) {
@@ -2217,6 +2303,7 @@ public:
         r.mtp_policy_rounds       = lane.mtp_policy_rounds;
         r.mtp_cumulative          = lane.mtp_cumulative;
         r.dflash_calibration      = lane.dflash_calibration;
+        r.gamma_downshift         = lane.gamma_downshift;
         r.ngram_accept            = lane.ngram_accept;
         r.constraint_trace        = lane.constraint_trace;
         r.cache_at_admission      = lane.cache_at_admission;
@@ -2236,6 +2323,7 @@ public:
         lane.mtp_policy_rounds       = r.mtp_policy_rounds;
         lane.mtp_cumulative          = r.mtp_cumulative;
         lane.dflash_calibration      = r.dflash_calibration;
+        lane.gamma_downshift         = r.gamma_downshift;
         lane.ngram_accept            = r.ngram_accept;
         lane.constraint_trace        = r.constraint_trace;
         lane.cache_at_admission      = r.cache_at_admission;
@@ -2398,6 +2486,10 @@ public:
         // The cached state may reach the paused frontier itself: then nothing replays.
         lane.replay = lane.state_tokens < r.target;
         lane.phase  = lane.replay ? Phase::Prefill : Phase::Decode;
+        // A replay's first prefill call waits per layer for the restore (prefix_waits); a lane that decodes at once
+        // has no such call, and its rounds (decode, verification, drafting) are graphs that wait for nothing: the
+        // compute stream waits here for the whole restore, which the lane's first round reads.
+        if (!lane.replay && lane.prefix.restore) { prefix_->order_after_restore(*lane.prefix.restore, device_.stream); }
         if (!lane.replay && lane.vision) { vision_release(lane); }
         transaction_lane_ = index;
         replaying_        = lane.replay;
@@ -2428,6 +2520,25 @@ public:
             if (token >= 0 && token < token_domain_) { ++host[static_cast<std::size_t>(token)]; }
         }
         upload_pinned(counts, host, bytes, s);
+    }
+
+    // Forced tokens are output tokens: the penalties count them (qwen3_5's append_forced_tokens), as the rebuild
+    // above counts them for a resumed request, so a request's logits do not depend on whether it was paused.
+    // Only a lane with penalties reads its counts (sampling_adjusts); the ids are the rebuild's (in the domain).
+    void count_forced_tokens(const Lane& lane, std::span<const TokenId> forced) {
+        if (lane.sampling.presence_penalty == 0.0F && lane.sampling.frequency_penalty == 0.0F) { return; }
+        std::vector<std::int32_t> ids;
+        ids.reserve(forced.size());
+        for (const TokenId token : forced) {
+            if (token >= 0 && token < token_domain_) { ids.push_back(static_cast<std::int32_t>(token)); }
+        }
+        if (ids.empty()) { return; }
+        const cudaStream_t s = device_.stream;
+        auto scope           = work_->scope();
+        Tensor device_ids    = work_->alloc(DType::I32, {static_cast<std::int32_t>(ids.size())});
+        upload_pinned(device_ids.data, ids.data(), 4ULL * ids.size(), s); // copied at the call (its staging ring)
+        Tensor counts(lane.sampling.token_counts, DType::I32, {token_domain_});
+        ops::increment_token_counts(device_ids, counts, s);
     }
 
     // Pauses a resident at its committed boundary (design §19.3.13): the prefix cache receives the
@@ -2623,9 +2734,17 @@ public:
     [[nodiscard]] bool leases_returnable() const noexcept {
         if (!kv_vmm_ || !residency_ || walk_.active || wide_active_) { return false; }
         const std::uint64_t lent = residency_->stats().lent_frames;
-        const std::uint64_t returnable = (stream_lease_.valid() ? stream_lease_.count : 0U) +
-                                         (work_lease_.valid() ? work_lease_.count : 0U);
-        return lent != 0 && lent == returnable;
+        return lent != 0 && lent == returnable_frames();
+    }
+    // The frames return_stream_lease and return_wide_work give back: the stream's ring, wide arena and walk
+    // area, and the wide workspace. (Counting the ring alone, after the arena and the walk area became leases
+    // of their own, kept every streamed prompt's loans from going back, so a request short of KV waited out
+    // the whole prompt: 16 s behind a cold 182K one, 2026-11-16.)
+    [[nodiscard]] std::uint64_t returnable_frames() const noexcept {
+        const auto count = [](const ExpertResidency::FrameLease& lease) -> std::uint64_t {
+            return lease.valid() ? lease.count : 0U;
+        };
+        return count(stream_lease_) + count(stream_wide_lease_) + count(stream_walk_lease_) + count(work_lease_);
     }
 
     // ---------------------------------------------------------------- execution
@@ -2638,6 +2757,16 @@ public:
         if (walk_.active) {
             if (walk_.lane != index) { throw std::logic_error("Qwen4Exp: another lane's prefill holds the layer walk"); }
             return walk_step(lane, index, start);
+        }
+        if (step_.active) {
+            if (step_.lane == index) {
+                bool compact = false;
+                const auto step_begin = step_.step_started;
+                if (!step_advance(compact)) { return step_partial_progress(lane); }
+                return complete_prefill_call(lane, index, step_.begin, step_.width, step_.last, step_.promotions,
+                                             step_begin, compact, nullptr);
+            }
+            step_abandon(); // the step state is one lane's: another lane's turn restarts this call
         }
         const std::int32_t begin = static_cast<std::int32_t>(lane.state_tokens);
         if (lane.next_call >= lane.calls.size() || lane.calls[lane.next_call] <= lane.state_tokens) {
@@ -2689,7 +2818,27 @@ public:
         const execution::VisionInput* vision = stage_vision(lane, static_cast<std::uint32_t>(begin), width);
         reset_l2_persist_for_prefill();
         bool prefill_compact = false;
-        if (rows_behind && (streamed || options_.device_experts)) {
+        // Prefix-cache waits are fine: prepare_forward hands them to the batch and each layer waits for
+        // its own event before reading or writing that layer's state. A layer count of 0 disables the
+        // stepped plumbing entirely (layer_step_enabled), and >= the layer count runs the whole call
+        // through it (bit-identical to the ordinary call).
+        const bool stepped = layer_step_enabled() && !streamed && vision == nullptr &&
+                             !lane.replay && !prefilling_besides(index);
+        if (stepped) {
+            // The stepped call stages its own n-gram rows synchronously into its private io and never
+            // uses the mapped cache: decode rounds between steps unpin those slots, so a stepped call
+            // must not depend on them.
+            {
+                const nvtx::ScopedRange rows_range(nvtx::Name::PrefillPleRows, nvtx::Category::Prefill,
+                                                   static_cast<std::uint64_t>(width));
+                stage_ngram(lane, lane.history, begin, width, 0, /*allow_mapped_cache=*/false);
+            }
+            bool compact = false;
+            if (!step_start(lane, index, begin, width, last, chunk ? &*chunk : nullptr, promotions, start, compact)) {
+                return step_partial_progress(lane);
+            }
+            prefill_compact = compact;
+        } else if (rows_behind && (streamed || options_.device_experts)) {
             prefill_compact = run_rows_behind(lane, begin, width, chunk ? &*chunk : nullptr, vision, streamed);
         } else {
             if (rows_behind) {
@@ -2699,33 +2848,7 @@ public:
             }
             prefill_compact = run(1, width, 1, chunk ? &*chunk : nullptr, vision, streamed);
         }
-        if (last && !prefilling_besides(index)) {
-            return_stream_lease();
-            return_wide_work();
-        }
-        lane.state_tokens += static_cast<std::uint32_t>(width);
-        if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
-        prefix_after_prefill_call(lane, index, last);
-        // The handoff is read only by the prompt's calls: it returns once the last is enqueued.
-        if (last && lane.vision) { vision_release(lane); }
-        if (!last) {
-            {
-                const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
-                device_.synchronize();
-            }
-            check_expert_error();
-            if (track_routes()) {
-                const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
-                                                        static_cast<std::uint64_t>(width));
-                trace_round(RouteTraceKind::PrefillChunk, 1, width, static_cast<std::uint32_t>(width), promotions,
-                            static_cast<std::uint32_t>(begin));
-                apply_prompt_routes(lane, width, promotions);
-            }
-            apply_vram_target(false);
-        }
-
-        return prefill_progress(lane, index, begin, width, static_cast<std::uint32_t>(width), last, promotions, start,
-                                prefill_compact);
+        return complete_prefill_call(lane, index, begin, width, last, promotions, start, prefill_compact, vision);
     }
 
     // A prefill call's routes into the residency: the lane's prompt uses (note_prompt_routes), then the
@@ -2735,14 +2858,7 @@ public:
     // column passes as not live), so the conversation's decode experts keep their ranks against the
     // turn's new tokens (a tool result, a pasted file).
     void apply_prompt_routes(Lane& lane, std::int32_t width, std::size_t promotions) {
-        static const double continuing = [] {
-            const auto value = temporary_switches::value("INFERNIX_TMP_CONTINUING_PROMPT");
-            const double fraction = value ? std::stod(*value) : 0.0;
-            if (value && !(fraction > 0.0 && fraction <= 1.0)) {
-                throw std::invalid_argument("INFERNIX_TMP_CONTINUING_PROMPT must be a fraction in (0, 1]");
-            }
-            return fraction;
-        }();
+        const double continuing = temporary_switches::continuing_prompt();
         if (continuing > 0.0 && lane.prompt_tokens != 0 &&
             static_cast<double>(lane.prefix.reused) >= continuing * static_cast<double>(lane.prompt_tokens)) {
             prompt_silent_.assign(static_cast<std::size_t>(width), 0);
@@ -2821,15 +2937,19 @@ public:
             return out;
         }
         // The Engine counts the prompt past the frontier it was told of: a lane resumed below it
-        // reports nothing until its walk passes it again.
-        out.processed_prompt_tokens = lane.state_tokens > lane.counted_tokens ? lane.state_tokens - lane.counted_tokens : 0U;
-        lane.counted_tokens         = std::max(lane.counted_tokens, lane.state_tokens);
+        // reports nothing until its walk passes it again. A replay's calls are all recomputation, which
+        // the Engine counts as replayed tokens, every call's (only its last call counted when they ran
+        // chunk-major: 317 of 1,341 tokens, FP8 Flash-Next, 2026-11-18).
+        if (!lane.replay) {
+            out.processed_prompt_tokens = lane.state_tokens > lane.counted_tokens ? lane.state_tokens - lane.counted_tokens : 0U;
+            lane.counted_tokens         = std::max(lane.counted_tokens, lane.state_tokens);
+        }
         if (last) {
             const std::uint32_t lanes[] = {index};
             const std::int32_t positions[] = {begin + width - 1};
             // The readout reads the logits before the sampler's constraints mask them.
             if (!lane.readout.empty()) { out.readout = read_prompt_frontier(lane); }
-            sample(lanes, positions, compact);
+            sample(lanes, positions, {.compact = compact});
             {
                 if (track_routes()) {
                 const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
@@ -2892,6 +3012,7 @@ public:
         //   --draft-tokens auto, the round's one width is chosen after it (dflash2_pair_width);
         // - otherwise two or more rows decode plain (one draft each measured slower at four rows).
         // A plain round's W = 1 catch-up keeps each drafter current.
+        // Verification stages per-column DRY penalty lists when DRY is active.
         const bool pair_round = options_.pair_speculation &&
                                 (batch == 2 ? (mtp_ || dflash2_) : (dflash2_ && batch > 2 && batch <= dflash2_rows_));
         std::int32_t pair_k = 0;
@@ -2902,7 +3023,8 @@ public:
         } else if (mtp_ && batch >= 3 && options_.pair_speculation && kMultiRowDrafts > 0.5) {
             pair_k = choose_multirow_draft_length(lanes, batch);
         }
-        const bool speculate = batch == 1 || (options_.pair_speculation && (pair_k > 0 || options_.ngram_draft_tokens > 0));
+        const bool speculate =
+            batch == 1 || (options_.pair_speculation && (pair_k > 0 || options_.ngram_draft_tokens > 0));
         std::array<std::int32_t, kMaximumConcurrency> wanted{};
         std::int32_t steps = 0;
         if (mtp_ || dflash2_) {
@@ -3173,7 +3295,11 @@ public:
                 // below --spec-min-p, and with --draft-tokens auto only the calibrated length of them
                 // (draft_length.h). The proposal staged only column 0's n-gram rows.
                 if (batch == 1 && !from_ngram_[0] && extents[0] > 0) {
-                    if (options_.auto_draft_length) { extents[0] = dflash2_auto_length(lanes_[lanes[0]], extents[0]); }
+                    if (options_.auto_draft_length) {
+                        extents[0] = dflash2_auto_length(lanes_[lanes[0]], extents[0]);
+                    } else if (kAdaptiveGamma) {
+                        extents[0] = lanes_[lanes[0]].gamma_downshift.effective_width(extents[0]);
+                    }
                 } else if (batch >= 2 && options_.auto_draft_length) {
                     // A multi-row DFlash2 round verifies one width across its drafter rows, chosen from
                     // all rows' drafts (dflash2_pair_width); its drafter rows keep at most that many.
@@ -3241,6 +3367,19 @@ public:
             }
             dflash_round_ = neural && width > 1;
         }
+        if (width > 1) {
+            prestage_verify_dry(std::span<const std::uint32_t>(lanes.data(), batch),
+                                std::span<std::int32_t>(extents.data(), batch), width);
+            if (width <= 1) {
+                dflash_round_      = false;
+                mtp_sampled_round_ = false;
+            }
+        }
+        if (kUpstreamMultiRowModel && batch >= 2) {
+            rows_last_         = batch;
+            rows_last_width_   = width > 1 ? width : 1;
+            rows_last_drafted_ = pair_k > 0;
+        }
         if (batch == 1) {
             last_round_verify_k_   = width > 1 ? extents[0] : 0;
             last_round_draft_exec_ = mtp_ ? mtp_executed_[0] : 0;
@@ -3266,7 +3405,19 @@ public:
         if (use_mapped_cache_ple()) { volume_.unpin_slots(); }
         if (!direct_ple) { prepare_decode_ngram_rows(round_lanes, round_positions); }
         const bool gated = !direct_ple && graph.executable.ready() && !volume_.cached(row_ids_);
+        bool any_grammar_constrained = false;
+        if (grammar_ != nullptr) {
+            for (std::int32_t b = 0; b < batch; ++b) {
+                if (grammar_->constrained(static_cast<std::size_t>(b))) {
+                    any_grammar_constrained = true;
+                    break;
+                }
+            }
+        }
+        const bool prestaged = !gated && !any_grammar_constrained;
         stage_decode(round_lanes, round_positions);
+        bool pre_any_branch_gate = false;
+        if (prestaged) { pre_any_branch_gate = stage_sampling_configs(round_lanes); }
         const std::uint32_t word = next_gate_word();
         if (!direct_ple && !gated) {
             read_prepared_decode_ngram_rows(round_lanes);
@@ -3279,7 +3430,8 @@ public:
         }
         // The route download stays in run_decode (GB10 placement, guarded by track_routes()).
         for (std::int32_t b = 0; b < batch; ++b) { ++lanes_[lanes[b]].state_tokens; }
-        sample(round_lanes, round_positions, use_screened_compact(screened));
+        sample(round_lanes, round_positions,
+               {.compact = use_screened_compact(screened), .prestaged = prestaged, .any_branch_gate = pre_any_branch_gate});
         deferred_ = {.columns = batch, .tokens = 1, .live = false, .pending = true};
         runtime::ExecutionTiming timing;
         timing.submit_host_ns = elapsed_ns(start);
@@ -3314,6 +3466,7 @@ public:
                 if (lane.proposer) { lane.proposer->append(token); }
                 if (cross_request_proposer_) { cross_request_proposer_->advance_cursor(lane.cross_cursor, token); }
             }
+            count_forced_tokens(lane, forced);
             const auto begin = static_cast<std::int32_t>(lane.state_tokens);
             stage_sequence(index, begin, static_cast<std::int32_t>(stride), lane.history);
             const auto chunk = stage_mtp_chunk(lane, index, begin, static_cast<std::int32_t>(stride));
@@ -3530,6 +3683,7 @@ public:
                 if (lanes_[i].phase != Phase::Free) { release(i); }
             }
             transaction_lane_.reset();
+            pause_.reset(); // an open Pause the failure kept poll_context from collecting: in_transaction() would stay true
             pending_transaction_ = 0;
             deferred_.pending    = false; // the failed round's cache update
             device_.synchronize();
@@ -3552,6 +3706,7 @@ public:
             if (lanes_[i].phase != Phase::Free) { release(i); }
         }
         transaction_lane_.reset();
+        pause_.reset(); // likewise an open Pause
         pending_transaction_ = 0;
         try { device_.synchronize(); } catch (...) {}
         if (clear_prefix_on_release_) { // a failed round may have published state it never computed
@@ -3673,6 +3828,7 @@ private:
             drafter_pool_->step(device_.stream);
             report_drafter_pool();
         }
+        report_screened_heads(/*force=*/false);
         apply_vram_target(false);
     }
 
@@ -3994,6 +4150,9 @@ public:
         std::string what         = code == ops::offloaded_moe::kErrorUnservedRecord ? "an SSD-only expert had no path to it"
                                    : code == ops::offloaded_moe::kErrorHostSilent   ? "the CPU expert service stopped answering"
                                    : code == ops::offloaded_moe::kErrorFetchSilent  ? "the SSD expert tier's read agent stopped answering"
+                                   : code == ops::offloaded_moe::kErrorDownStalled  ? "an expert's down pass waited past its bound for its h"
+                                   : code == ops::offloaded_moe::kErrorHostStalled  ? "the CPU expert service did not answer within its bound"
+                                   : code == ops::offloaded_moe::kErrorFetchStalled ? "the SSD expert tier's read agent did not land a record within its bound"
                                                                                      : "an expert record could not be read (" +
                                                                                        std::generic_category().message(static_cast<int>(code)) + ")";
         throw runtime::RecoverableExecutionError("Qwen3.8-Flash-Next layer " + std::to_string(value >> 16U) + ": " + what);
@@ -4437,6 +4596,7 @@ private:
 
     void release(std::uint32_t index) noexcept {
         Lane& lane = lanes_[index];
+        if (step_.active && step_.lane == index) { step_abandon(); }
         if (continuing_calls_ != 0) {
             // TEMPORARY (INFERNIX_TMP_CONTINUING_PROMPT, CF-01): the positive control of the arm.
             try {
@@ -4497,6 +4657,10 @@ private:
         lane.replay       = false;
         lane.extent       = 0;
         ++revision_;
+        if (std::all_of(lanes_.begin(), lanes_.begin() + static_cast<std::ptrdiff_t>(options_.max_concurrency),
+                        [](const Lane& other) { return other.phase == Phase::Free; })) {
+            report_screened_heads(/*force=*/true);
+        }
         kv_busy();
         try { shrink_kv(); } catch (...) {}
         // A cache a failure may have left wrong state in (prefix_withdraw could not tell its entries
@@ -5057,24 +5221,48 @@ private:
         // The ring's copies queue on the copy engine behind the io upload above. A call the CPU can
         // share (design §19.3.12) gates the stream on each layer's routing.
         split_call_ = streamed && split_policy_ && batch * width <= split_columns();
-        if (streamed) {
-            expert_stream_->begin(ring_span(), residency_->host_table(), s, split_call_);
-            tier_losses_at_span_ = tier_losses();
-        }
-        const WideWork wide(*this, batch * width);
+        bool begun  = false;
+        // Lives to the end of the call (after the stream's end and the route download), as before; built inside
+        // the try, since its fallback allocation can fail the call (RecoverableExecutionError).
+        std::optional<WideWork> wide;
         const auto* staged_slots = reinterpret_cast<const std::uint32_t*>(host_io() + io_layout_.slots);
         const bool screened =
             logit_columns > 0 &&
             screened_round(std::span<const std::uint32_t>(staged_slots, static_cast<std::size_t>(batch)),
                            logit_columns);
         try {
-            forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed,
-                         /*decode_round=*/false, screened);
+            if (streamed) {
+                expert_stream_->begin(ring_span(), residency_->host_table(), s, split_call_);
+                begun                = true;
+                tier_losses_at_span_ = tier_losses();
+            }
+            wide.emplace(*this, batch * width);
+            const bool fixed_wide_workspace =
+                !wide_active_ || (options_.device_experts && wide_fallback_.p != nullptr &&
+                                  !work_lease_.valid() && !stream_lease_.valid());
+            const bool can_graph_prefill =
+                options_.use_cuda_graph && options_.device_experts && !c_.lossless && !options_.causal_scoring &&
+                !scoring_ && fixed_wide_workspace && !walk_.active && !streamed &&
+                batch == 1 && host_lanes_[0] == 0 && width == chunk_ &&
+                (width == 1024 || width == 2048 || width == 4096) &&
+                chunk == nullptr && vision == nullptr && gate == nullptr &&
+                next_waits_[0].empty() && next_waits_[1].empty() && (logit_columns == 0 || logit_columns == 1);
+            if (can_graph_prefill) {
+                const std::size_t w_idx = width == 1024 ? 0U : (width == 2048 ? 1U : 2U);
+                const std::size_t slot_idx = logit_columns == 0 ? 0U : (screened ? 2U : 1U);
+                replay_prefill_graph(prefill_graphs_[w_idx][slot_idx], [&] {
+                    forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed,
+                                 /*decode_round=*/false, screened);
+                });
+            } else {
+                forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed,
+                             /*decode_round=*/false, screened);
+            }
             if (dflash2_) { dflash2_call_context(batch, width); }
         } catch (...) {
-            // A failed call (an unreadable record, say) still returns the stream's slots: left
-            // active, the next streamed chunk could never begin and the release would refuse.
-            if (streamed) { expert_stream_->end(); }
+            // A failed call (an unreadable record, the wide workspace's allocation, say) still returns the
+            // stream's slots: left active, the next streamed chunk could never begin and the release would refuse.
+            if (begun) { expert_stream_->end(); }
             split_call_ = false;
             throw;
         }
@@ -5082,6 +5270,212 @@ private:
         split_call_ = false;
         if (track_routes()) { residency_->enqueue_route_download(s, batch * width); }
         return use_screened_compact(screened);
+    }
+
+    // ---- layer-stepped prefill (EngineOptions::prefill_layer_steps) ----
+
+    // The stepped call's shape this prototype supports: device-resident experts, no route trace, no
+    // lossless/scoring/dflash path and no expert walk.
+    [[nodiscard]] bool layer_step_enabled() const noexcept {
+        return step_area_ != nullptr && options_.device_experts && !track_routes() && !c_.lossless &&
+               !options_.causal_scoring && !dflash2_ && !scoring_ && step_layers_ > 0;
+    }
+
+    // The staged MTP chunk with its device tensors moved from the Program io to the step's private copy.
+    [[nodiscard]] execution::MtpChunk step_chunk(const execution::MtpChunk& chunk) const {
+        execution::MtpChunk out = chunk;
+        auto* base   = static_cast<std::byte*>(step_area_->p);
+        auto* origin = static_cast<std::byte*>(io_device_.p);
+        const auto rebase = [&](Tensor& t) {
+            if (t.data == nullptr) { return; }
+            const auto offset = static_cast<std::size_t>(static_cast<std::byte*>(t.data) - origin);
+            t.data = base + offset;
+        };
+        rebase(out.ids);
+        rebase(out.positions);
+        if (out.rope_positions != nullptr) {
+            out.rope_positions = reinterpret_cast<std::int32_t*>(
+                base + (reinterpret_cast<std::byte*>(out.rope_positions) - origin));
+        }
+        if (out.block_start_rope != nullptr) {
+            out.block_start_rope = reinterpret_cast<std::int32_t*>(
+                base + (reinterpret_cast<std::byte*>(out.block_start_rope) - origin));
+        }
+        return out;
+    }
+
+    // A partial unit's progress: nothing committed, the reservation kept.
+    PrefillProgress step_partial_progress(Lane& lane) {
+        PrefillProgress out;
+        out.summary                 = prefill_summary(lane);
+        out.processed_prompt_tokens = 0;
+        out.complete                = false;
+        out.capacity_released       = false;
+        // The Engine's decode-share accounting reads this timing: a partial unit that reports zero
+        // time starves the decoding lanes for the whole chunk.
+        out.timing.submit_host_ns = elapsed_ns(step_.step_started);
+        lane.prefill_ns += out.timing.submit_host_ns;
+        return out;
+    }
+
+    [[nodiscard]] Tensor step_residual(std::int32_t width) const {
+        return Tensor(static_cast<std::byte*>(step_area_->p) + step_io_bytes_, DType::BF16, {width_, width});
+    }
+
+    // First step of a call: upload the staged io into the private copy, assemble the Forward batch
+    // against it, embed, and run the first layer step. False while layers remain.
+    bool step_start(Lane& lane, std::uint32_t index, std::int32_t begin, std::int32_t width, bool last,
+                    const execution::MtpChunk* chunk, std::size_t promotions, Clock::time_point start,
+                    bool& compact) {
+        (void)lane;
+        const cudaStream_t s = device_.stream;
+        step_                = StepCall{};
+        step_.lane           = index;
+        step_.call_index     = lane.next_call - 1U; // advance_prefill consumed this call
+        step_.begin          = begin;
+        step_.width          = width;
+        step_.last           = last;
+        step_.promotions     = promotions;
+        step_.started        = start;
+        step_.step_started   = start;
+        diagnostic("layer step start: lane " + std::to_string(index) + ", begin " + std::to_string(begin) +
+                       ", width " + std::to_string(width) + (last ? " (last)" : "") + ", " +
+                       std::to_string(step_layers_) + " layers a step",
+                   DiagnosticLevel::Debug);
+        auto* slot           = static_cast<std::byte*>(step_area_->p);
+        if (chunk != nullptr) { step_.chunk = step_chunk(*chunk); }
+        const std::size_t prefix = io_prefix(width, /*allow_mapped_cache=*/false);
+        if ((chunk != nullptr) && prefix == io_layout_.mtp_ids) {
+            upload_pinned(slot, io_host_.data(), io_layout_.bytes, s);
+        } else {
+            upload_pinned(slot, io_host_.data(), prefix, s);
+            if (chunk != nullptr) {
+                upload_pinned(slot + io_layout_.mtp_ids, host_io() + io_layout_.mtp_ids,
+                              io_layout_.bytes - io_layout_.mtp_ids, s);
+            }
+        }
+        const auto* staged_slots = reinterpret_cast<const std::uint32_t*>(host_io() + io_layout_.slots);
+        const bool screened      = screened_round(std::span<const std::uint32_t>(staged_slots, 1), 1);
+        step_.call               = std::make_unique<PreparedCall>();
+        prepare_forward(*step_.call, slot, 1, width, 1, nullptr, step_.chunk ? &*step_.chunk : nullptr, nullptr,
+                        nullptr, /*streamed=*/false, /*decode_round=*/false, screened,
+                        /*allow_mapped_cache=*/false);
+        step_.host_slot             = static_cast<std::int32_t>(index);
+        step_.call->batch.host_slots       = std::span<const std::int32_t>(&step_.host_slot, 1);
+        step_.call->batch.host_table_rows  = step_.call->batch.host_slots;
+        Tensor residual = step_residual(width);
+        // Intermediate calls never read the head: skip its projection (and its shared-logit writes) by
+        // leaving logits null.
+        Tensor* const logits = last ? &step_.call->logits : nullptr;
+        forward_->begin_call(step_.call->batch, logits);
+        forward_->embed(step_.call->batch, residual);
+        const std::uint32_t end = std::min<std::uint32_t>(c_.num_hidden_layers, static_cast<std::uint32_t>(step_layers_));
+        {
+            const WideWork wide(*this, width);
+            for (std::uint32_t l = 0; l < end; ++l) { forward_->layer(l, step_.call->batch, residual, nullptr); }
+        }
+        step_.next_layer = end;
+        compact          = last && step_.call->compact;
+        if (end >= c_.num_hidden_layers) {
+            forward_->finish(step_.call->batch, residual, logits);
+            if (compact) { round_logits(1, s); }
+            step_.call.reset();
+            step_.chunk.reset();
+            return true;
+        }
+        // The drain is required: the Engine runs the next lane's decode round between steps, and its
+        // kernels and staging must not overlap the step's enqueued work (measured: without it the
+        // resident lane's output changes).
+        {
+            const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
+            device_.synchronize();
+        }
+        check_expert_error();
+        step_.active = true;
+        return false;
+    }
+
+    // A later step of the call held by step_: its own unit boundary (device wait), a fresh workspace
+    // (begin_call) and the next layer range. False while layers remain.
+    bool step_advance(bool& compact) {
+        const cudaStream_t s = device_.stream;
+        step_.step_started = Clock::now();
+        {
+            const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
+            device_.synchronize();
+        }
+        check_expert_error();
+        reset_l2_persist_for_prefill();
+        const std::uint32_t end = std::min<std::uint32_t>(
+            c_.num_hidden_layers, static_cast<std::uint32_t>(step_.next_layer + step_layers_));
+        Tensor residual = step_residual(step_.width);
+        Tensor* const logits = step_.last ? &step_.call->logits : nullptr;
+        const WideWork wide(*this, step_.width);
+        forward_->begin_call(step_.call->batch, logits);
+        for (std::uint32_t l = static_cast<std::uint32_t>(step_.next_layer); l < end; ++l) {
+            forward_->layer(l, step_.call->batch, residual, nullptr);
+        }
+        diagnostic("layer step: lane " + std::to_string(step_.lane) + " layers " +
+                       std::to_string(step_.next_layer) + ".." + std::to_string(end),
+                   DiagnosticLevel::Debug);
+        step_.next_layer = static_cast<std::int32_t>(end);
+        compact          = step_.last && step_.call->compact;
+        if (end >= c_.num_hidden_layers) { forward_->finish(step_.call->batch, residual, logits); }
+        if (compact && end >= c_.num_hidden_layers) { round_logits(1, s); }
+        if (end >= c_.num_hidden_layers) {
+            step_.call.reset();
+            step_.chunk.reset();
+            step_.active = false; // the caller completes the call from step_'s stored geometry
+            return true;
+        }
+        return false;
+    }
+
+    // Abandons a partial call (another lane's prefill turn, release, pause): its layers were enqueued
+    // against private state only, so the lane restarts the call from its committed frontier.
+    void step_abandon() noexcept {
+        if (!step_.active) { return; }
+        try { device_.synchronize(); } catch (...) {}
+        diagnostic("layer step abandoned: lane " + std::to_string(step_.lane), DiagnosticLevel::Warning);
+        // The call was consumed when the step began: rewind the cursor, or the lane would look for a
+        // next call from a state it never reached. Its partial KV writes are overwritten by the rerun.
+        if (step_.lane < options_.max_concurrency && lanes_[step_.lane].phase != Phase::Free) {
+            lanes_[step_.lane].next_call = step_.call_index;
+        }
+        step_ = StepCall{};
+    }
+
+    // The tail every completed prefill call runs: state advance, prefix publication, the call's waits
+    // and the progress the Engine consumes.
+    PrefillProgress complete_prefill_call(Lane& lane, std::uint32_t index, std::int32_t begin, std::int32_t width,
+                                          bool last, std::size_t promotions, Clock::time_point start,
+                                          bool prefill_compact, const execution::VisionInput* vision) {
+        if (last && !prefilling_besides(index)) {
+            return_stream_lease();
+            return_wide_work();
+        }
+        lane.state_tokens += static_cast<std::uint32_t>(width);
+        if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
+        prefix_after_prefill_call(lane, index, last);
+        // The handoff is read only by the prompt's calls: it returns once the last is enqueued.
+        if (last && lane.vision) { vision_release(lane); }
+        if (!last) {
+            {
+                const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
+                device_.synchronize();
+            }
+            check_expert_error();
+            if (track_routes()) {
+                const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
+                                                        static_cast<std::uint64_t>(width));
+                trace_round(RouteTraceKind::PrefillChunk, 1, width, static_cast<std::uint32_t>(width), promotions,
+                            static_cast<std::uint32_t>(begin));
+                apply_prompt_routes(lane, width, promotions);
+            }
+            apply_vram_target(false);
+        }
+        return prefill_progress(lane, index, begin, width, static_cast<std::uint32_t>(width), last, promotions, start,
+                                prefill_compact);
     }
 
     // run() for a streamed prefill call staged without its n-gram rows: a helper thread reads them into the io
@@ -5228,23 +5622,33 @@ private:
                 return (lease.count + layers - 1) / layers;
             };
             ExpertResidency::FrameLease wide, walk;
-            if (const std::size_t wide_bytes = pending_wide_bytes(width); wide_bytes > 0) {
-                if (wide_bytes + residency_->lend_pitch() > residency_->lendable_bytes()) { return false; }
-                wide = residency_->lend(wide_bytes, device_.stream, writers);
-            }
-            if (walk_bytes > 0 && walk_bytes + 2 * (kStreamHalfMin + 1) * slot <= residency_->lendable_bytes()) {
-                walk = residency_->lend(walk_bytes, device_.stream, writers);
-            }
-            const std::uint32_t widened = std::min(E, most + std::max(per_layer(wide), per_layer(walk)));
-            // The ring as wide as the room left allows (at most 2 * half + 1 slots).
-            const auto room_slots = static_cast<std::uint32_t>(residency_->lendable_bytes() / slot);
-            const std::uint32_t half = std::min(widened, room_slots > 1 ? (room_slots - 1) / 2 : 0U);
-            if (half < kStreamHalfMin) {
+            // The leases taken here go back on every way out but the last: one left loaned would keep the KV pool
+            // from growing into the cache (leases_returnable) and the cache from resizing.
+            const auto give_back = [&] {
                 if (walk.valid()) { residency_->give_back(walk, device_.stream); }
                 if (wide.valid()) { residency_->give_back(wide, device_.stream); }
-                return false;
+            };
+            try {
+                if (const std::size_t wide_bytes = pending_wide_bytes(width); wide_bytes > 0) {
+                    if (wide_bytes + residency_->lend_pitch() > residency_->lendable_bytes()) { return false; }
+                    wide = residency_->lend(wide_bytes, device_.stream, writers);
+                }
+                if (walk_bytes > 0 && walk_bytes + 2 * (kStreamHalfMin + 1) * slot <= residency_->lendable_bytes()) {
+                    walk = residency_->lend(walk_bytes, device_.stream, writers);
+                }
+                const std::uint32_t widened = std::min(E, most + std::max(per_layer(wide), per_layer(walk)));
+                // The ring as wide as the room left allows (at most 2 * half + 1 slots).
+                const auto room_slots    = static_cast<std::uint32_t>(residency_->lendable_bytes() / slot);
+                const std::uint32_t half = std::min(widened, room_slots > 1 ? (room_slots - 1) / 2 : 0U);
+                if (half < kStreamHalfMin) {
+                    give_back();
+                    return false;
+                }
+                stream_lease_ = residency_->lend((2ULL * half + 1) * slot, device_.stream, writers);
+            } catch (...) {
+                give_back();
+                throw;
             }
-            stream_lease_      = residency_->lend((2ULL * half + 1) * slot, device_.stream, writers);
             stream_wide_lease_ = wide;
             stream_walk_lease_ = walk;
             stream_ring_bytes_ = stream_lease_.memory.bytes;
@@ -5406,15 +5810,18 @@ private:
             }
             if (!work_lease_.valid() && wide_fallback_.p == nullptr) {
                 const std::size_t lend = std::max(need, pending_wide_bytes(columns));
-                if (residency_->frames() > 0 && lend + residency_->lend_pitch() <= residency_->lendable_bytes()) {
+                if (!options_.device_experts && residency_->frames() > 0 &&
+                    lend + residency_->lend_pitch() <= residency_->lendable_bytes()) {
                     const cudaStream_t writers[] = {device_.stream};
                     work_lease_ = residency_->lend(lend, device_.stream, writers);
                 } else {
-                    diagnostic("the prefill workspace could not be lent from the expert cache; " +
-                                   std::to_string(wide_work_ >> 20) + " MiB are allocated for the prompt",
-                               DiagnosticLevel::Warning);
-                    // The cache shrank under VRAM pressure: a failed allocation fails this prompt's
-                    // requests, not the Engine.
+                    if (!options_.device_experts) {
+                        diagnostic("the prefill workspace could not be lent from the expert cache; " +
+                                       std::to_string(wide_work_ >> 20) + " MiB are allocated for the prompt",
+                                   DiagnosticLevel::Warning);
+                    }
+                    // The cache shrank under VRAM pressure (or experts stay resident on device): a failed
+                    // allocation fails this prompt's requests, not the Engine.
                     try {
                         wide_fallback_ = DeviceBuffer(wide_work_);
                     } catch (const std::exception& error) {
@@ -5444,7 +5851,7 @@ private:
     void return_wide_work() {
         if (work_lease_.valid()) { residency_->give_back(work_lease_, device_.stream); }
         work_lease_ = {};
-        if (wide_fallback_.p != nullptr) {
+        if (!options_.device_experts && wide_fallback_.p != nullptr) {
             device_.synchronize();
             wide_fallback_ = DeviceBuffer{};
         }
@@ -5570,7 +5977,8 @@ private:
         // the chat template's reasoning close (the reasoning -> content/tool-call boundary) — where a missed row
         // showed up as a whitespace run (2026-12-04). TEMPORARY (INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0): the old
         // behaviour, for the A/B.
-        if (screened_turn_boundary_) {
+        const bool tiered_exact = parameters_.output_head_tiered && parameters_.output_head_tiered->valid();
+        if (!tiered_exact && screened_turn_boundary_) {
             for (const std::uint32_t lane : lanes) {
                 const Lane& row = lanes_[lane];
                 const std::int32_t previous = row.history.empty() ? -1 : row.history.back();
@@ -5580,9 +5988,9 @@ private:
                 }
             }
         }
-        // A verification round commits draft tokens: the screen's approximate logits can accept a draft the exact
-        // head would reject (the true top row outside the screen's candidate rows), so drafts are verified by the
-        // exact head. Plain decode (one column) keeps the screen.
+        // A verification round commits draft tokens: the approximate 2-bit screen's logits can accept a
+        // draft the exact head would reject, and multi-column speculative verification is faster through
+        // the exact single-pass Q8 LM head than the multi-pass tiered screen.
         if (screened_verify_exact_ && columns > 1) { return false; }
         constexpr std::int32_t kMaxRescored = ops::ScreenedHeadPolicy{}.rescored;
         for (std::size_t b = 0; b < lanes.size(); ++b) {
@@ -5592,6 +6000,7 @@ private:
                                             (sc.top_k > 0 && sc.top_k <= kMaxRescored && sc.min_p >= 0.01F &&
                                              sc.temperature * std::log(1.0F / sc.min_p) <= ops::ScreenedHeadPolicy{}.margin);
             if (!top_bounded || sc.presence_penalty != 0.0F || sc.frequency_penalty != 0.0F ||
+                runtime::dry_active(sc) ||
                 !lane.readout.empty() || lane.constraint != nullptr ||
                 (grammar_ != nullptr && grammar_->constrained(b))) {
                 return false;
@@ -5725,6 +6134,23 @@ private:
         prepare_graph(graph, [&] { graph.definition.capture(s, body); });
     }
 
+    void replay_prefill_graph(DecodeGraph& graph, const std::function<void()>& body) {
+        const cudaStream_t s = device_.stream;
+        if (!options_.use_cuda_graph) {
+            body();
+            return;
+        }
+        if (graph.executable.ready()) {
+            if (!graph_set_.capturing) {
+                reset_l2_persist_for_prefill();
+                graph.executable.launch(s);
+            }
+            return;
+        }
+        reset_l2_persist_for_prefill();
+        prepare_graph(graph, [&] { graph.definition.capture(s, body); }, /*enable_decode_l2=*/false);
+    }
+
     // replay for a chain of `steps` bodies whose body j > 0 runs only while the gate after body
     // j - 1 passes (DecodeGraphDefinition::capture_gated_chain).
     void replay_gated(DecodeGraph& graph, std::int32_t steps, const std::function<void(std::int32_t)>& body,
@@ -5750,7 +6176,7 @@ private:
     // A graph's capture (`capture` records its body on the device stream) and instantiation, then its first
     // launch; while capture_graph_set captures the startup set, its upload instead (nothing runs: a graph
     // reads its inputs by address when it is launched).
-    void prepare_graph(DecodeGraph& graph, const std::function<void()>& capture) {
+    void prepare_graph(DecodeGraph& graph, const std::function<void()>& capture, bool enable_decode_l2 = true) {
         const cudaStream_t s = device_.stream;
         // A first-use capture's host latency must not enter the online draft-length cost fit.
         last_round_verify_k_   = -1;
@@ -5761,7 +6187,7 @@ private:
             throw std::logic_error("Qwen4Exp: a graph capture inside a wide call or with pending layer waits");
         }
         const std::size_t free_before = trace_ ? trace_free() : 0;
-        if (graph_set_.capturing) {
+        if (graph_set_.capturing || !enable_decode_l2) {
             capture();
         } else {
             const DecodeL2PersistGuard l2_guard(*this);
@@ -5773,7 +6199,7 @@ private:
             ++graph_set_.captured;
         } else {
             graph.executable.launch(s);
-            if (graph_set_.at_startup) {
+            if (enable_decode_l2 && graph_set_.at_startup) {
                 diagnostic("CUDA graph " + graph_label(graph) +
                                " captured at its first use: the startup capture did not "
                                "include its shape",
@@ -5841,36 +6267,51 @@ private:
         }
     }
 
-    void forward_call(std::int32_t batch, std::int32_t width, std::int32_t logit_columns,
-                      const execution::ForwardVerify* verify = nullptr, const execution::MtpChunk* chunk = nullptr,
-                      const execution::VisionInput* vision = nullptr, const execution::NgramRowGate* gate = nullptr,
-                      bool streamed = false, bool decode_round = false, bool screened_head = false,
-                      ForwardPart part = ForwardPart::Full) {
+    // A staged call's Forward inputs and launch buffers. The batch may point into any io image (the
+    // Program's, or a private copy); the gather/compact structures it borrows live beside it, so a
+    // caller that keeps the call across engine steps keeps them alive too.
+    struct PreparedCall {
+        execution::ForwardBatch batch;
+        ops::PleCacheGather ple_cache_gather;
+        execution::ForwardBatch::ScreenedCompactOut compact_out;
+        Tensor logits;
+        bool compact = false;
+    };
+
+    // Assembles a call's Forward batch from the staged io image at `base` (the Program's io, or a
+    // private copy for a call that spans engine steps) and the lane's pending waits. Consumes
+    // next_waits_; the caller then runs the whole call with Forward::run, or layer by layer.
+    void prepare_forward(PreparedCall& out, std::byte* base, std::int32_t batch, std::int32_t width,
+                         std::int32_t logit_columns, const execution::ForwardVerify* verify,
+                         const execution::MtpChunk* chunk, const execution::VisionInput* vision,
+                         const execution::NgramRowGate* gate, bool streamed, bool decode_round,
+                         bool screened_head, bool allow_mapped_cache = true) {
         require_tier_round();
-        execution::ForwardBatch fb = io_batch(static_cast<std::byte*>(io_device_.p), batch, width, logit_columns);
+        out = PreparedCall{};
+        execution::ForwardBatch& fb = out.batch;
+        fb = io_batch(base, batch, width, logit_columns);
         fb.decode_round  = decode_round;
         fb.screened_head = screened_head;
         fb.ngram_gate    = gate;
-        ops::PleCacheGather cache_gather;
-        if (use_mapped_cache_ple()) {
-            cache_gather.cache_base    = volume_.cache_device_ptr();
-            cache_gather.fallback_rows = io_host_.device_data() != nullptr
-                                             ? static_cast<std::byte*>(io_host_.device_data()) + io_layout_.ngram
-                                             : host_io() + io_layout_.ngram;
-            cache_gather.slots         = reinterpret_cast<const std::uint32_t*>(
+        if (use_mapped_cache_ple() && allow_mapped_cache) {
+            out.ple_cache_gather.cache_base    = volume_.cache_device_ptr();
+            out.ple_cache_gather.fallback_rows = io_host_.device_data() != nullptr
+                                                     ? static_cast<std::byte*>(io_host_.device_data()) + io_layout_.ngram
+                                                     : host_io() + io_layout_.ngram;
+            out.ple_cache_gather.slots         = reinterpret_cast<const std::uint32_t*>(
                 ngram_slots_host_.device_data() != nullptr ? ngram_slots_host_.device_data()
                                                            : ngram_slots_host_.data());
-            cache_gather.cache_slots   = volume_.cache_slot_count();
-            cache_gather.heads         = dim(hash_.heads());
-            cache_gather.head_width    = dim(c_.ple.head_width());
-            cache_gather.row_bytes     = dim(ngram_table().row_bytes);
+            out.ple_cache_gather.cache_slots   = volume_.cache_slot_count();
+            out.ple_cache_gather.heads         = dim(hash_.heads());
+            out.ple_cache_gather.head_width    = dim(c_.ple.head_width());
+            out.ple_cache_gather.row_bytes     = dim(ngram_table().row_bytes);
             if (gate != nullptr) {
-                cache_gather.ready      = gate->ready;
-                cache_gather.expected   = gate->expected;
-                cache_gather.wait_stats = gate->wait_stats;
-                cache_gather.wait_row   = gate->wait_row;
+                out.ple_cache_gather.ready      = gate->ready;
+                out.ple_cache_gather.expected   = gate->expected;
+                out.ple_cache_gather.wait_stats = gate->wait_stats;
+                out.ple_cache_gather.wait_row   = gate->wait_row;
             }
-            fb.ple_cache_gather = &cache_gather;
+            fb.ple_cache_gather = &out.ple_cache_gather;
             fb.ngram_gate       = nullptr;
         }
         fb.verify        = verify;
@@ -5897,26 +6338,35 @@ private:
             const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
             fb.lossless_keys      = *std::max_element(positions, positions + cols) + 1;
         }
-        execution::ForwardBatch::ScreenedCompactOut compact_out;
-        const bool compact = use_screened_compact(screened_head) && logit_columns > 0;
-        if (compact) {
-            compact_out.ids     = Tensor(compact_ids_.p, DType::I32, {kCompactCap, logit_columns});
-            compact_out.logits  = Tensor(compact_logits_.p, DType::FP32, {kCompactCap, logit_columns});
-            compact_out.counts  = Tensor(compact_counts_.p, DType::I32, {logit_columns});
-            fb.screened_compact = &compact_out;
+        out.compact = use_screened_compact(screened_head) && logit_columns > 0;
+        if (out.compact) {
+            out.compact_out.ids    = Tensor(compact_ids_.p, DType::I32, {kCompactCap, logit_columns});
+            out.compact_out.logits = Tensor(compact_logits_.p, DType::FP32, {kCompactCap, logit_columns});
+            out.compact_out.counts = Tensor(compact_counts_.p, DType::I32, {logit_columns});
+            fb.screened_compact    = &out.compact_out;
         }
-        Tensor logits = head_logits(logit_columns);
+        out.logits = head_logits(logit_columns);
+    }
+
+    void forward_call(std::int32_t batch, std::int32_t width, std::int32_t logit_columns,
+                      const execution::ForwardVerify* verify = nullptr, const execution::MtpChunk* chunk = nullptr,
+                      const execution::VisionInput* vision = nullptr, const execution::NgramRowGate* gate = nullptr,
+                      bool streamed = false, bool decode_round = false, bool screened_head = false,
+                      ForwardPart part = ForwardPart::Full) {
+        PreparedCall call;
+        prepare_forward(call, static_cast<std::byte*>(io_device_.p), batch, width, logit_columns, verify, chunk,
+                        vision, gate, streamed, decode_round, screened_head);
         if (part == ForwardPart::Head) {
-            forward_->run_range(fb, logits, 0, verify_split_layer(), /*do_embed=*/true, /*do_finish=*/false);
+            forward_->run_range(call.batch, call.logits, 0, verify_split_layer(), /*do_embed=*/true, /*do_finish=*/false);
             return;
         }
         if (part == ForwardPart::Tail) {
-            forward_->run_range(fb, logits, verify_split_layer(), c_.num_hidden_layers, /*do_embed=*/false,
+            forward_->run_range(call.batch, call.logits, verify_split_layer(), c_.num_hidden_layers, /*do_embed=*/false,
                                 /*do_finish=*/true);
         } else {
-            forward_->run(fb, logits);
+            forward_->run(call.batch, call.logits);
         }
-        if (!compact) { round_logits(logit_columns, device_.stream); }
+        if (!call.compact) { round_logits(logit_columns, device_.stream); }
     }
 
     // The head's logits of `columns` columns as the Forward writes them: FP32 (logits32_), or with BF16 logits on
@@ -6071,7 +6521,8 @@ private:
         bool any_constrained           = false;
         for (std::int32_t b = 0; b < batch; ++b) {
             const Lane& lane = lanes_[lanes[b]];
-            if (lane.constraint != nullptr || (grammar_ != nullptr && grammar_->constrained(static_cast<std::size_t>(b)))) {
+            if (lane.constraint != nullptr || runtime::dry_active(lane.sampling) ||
+                (grammar_ != nullptr && grammar_->constrained(static_cast<std::size_t>(b)))) {
                 any_constrained = true;
                 break;
             }
@@ -6079,7 +6530,7 @@ private:
         const std::int32_t model_limit =
             std::min(dim(c_.context_ceiling()), static_cast<std::int32_t>(options_.max_context));
         if (options_.univer_trees && batch == 1 && !c_.lossless && !any_constrained &&
-            (sampled_preview || (mtp_ && !dflash_round_))) {
+            (sampled_preview || dflash_round_ || (mtp_ && !dflash_round_))) {
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
             for (std::int32_t b = 0; b < batch; ++b) {
                 const Lane& lane = lanes_[lanes[b]];
@@ -6143,8 +6594,31 @@ private:
                         continue;
                     }
                 }
-                if (!sampled_preview || !row_sampled) { continue; }
+                if (!row_sampled) {
+                    if (dflash_round_ && sampled_dflash_drafts_ && !from_ngram_[b]) {
+                        const std::size_t off = static_cast<std::size_t>(b) * dflash_k_ * C;
+                        const std::int32_t* greedy_cands = dflash_host(dflash_io_.candidates + off);
+                        const std::int32_t avail_lite = std::min(avail_sides, kMaxLiteTreeSides);
+                        const auto dec = choose_greedy_lite_tree(
+                            drafts_[b], std::span<const std::int32_t>(greedy_cands, static_cast<std::size_t>(n) * C), C,
+                            std::span<const float>(dflash_confidence_[b].data(), static_cast<std::size_t>(n)),
+                            positions[b], r_, avail_lite);
+                        if (dec.count > 0) {
+                            row_is_tree_[b]     = true;
+                            tree_side_count_[b] = dec.count;
+                            for (std::int32_t k = 0; k < dec.count; ++k) {
+                                tree_side_tokens_[b][static_cast<std::size_t>(k)] =
+                                    dec.side_tokens[static_cast<std::size_t>(k)];
+                                tree_side_parents_[b][static_cast<std::size_t>(k)] =
+                                    dec.side_parents[static_cast<std::size_t>(k)];
+                            }
+                            width = std::max(width, n + 1 + dec.count);
+                        }
+                    }
+                    continue;
+                }
                 const std::int32_t avail_root_fork = std::min(avail_sides, kMaxRootForkSides);
+                if (!sampled_preview) { continue; }
                 if (from_ngram_[b]) {
                     if ((r_ <= 1 || (positions[b] % r_) != (r_ - 2)) &&
                         ngram_alt_token_[b] >= 0 && ngram_alt_token_[b] != drafts_[b][0]) {
@@ -6156,6 +6630,26 @@ private:
                     continue;
                 }
                 if (cands == nullptr || qs == nullptr) { continue; }
+                if (dflash_sampled_preview) {
+                    const std::int32_t avail_lite = std::min(avail_sides, kMaxLiteTreeSides);
+                    const auto dec = choose_sampled_lite_tree(
+                        drafts_[b], std::span<const std::int32_t>(cands, static_cast<std::size_t>(n) * C),
+                        std::span<const float>(qs, static_cast<std::size_t>(n) * C), C, lane.mtp_accept,
+                        positions[b], r_, lane.sampling.seed, dim(c_.moe.experts), dim(c_.moe.top_k),
+                        dense_equiv_experts(lane.state_tokens), avail_lite);
+                    if (dec.count > 0) {
+                        row_is_tree_[b]     = true;
+                        tree_side_count_[b] = dec.count;
+                        for (std::int32_t k = 0; k < dec.count; ++k) {
+                            tree_side_tokens_[b][static_cast<std::size_t>(k)] =
+                                dec.side_tokens[static_cast<std::size_t>(k)];
+                            tree_side_parents_[b][static_cast<std::size_t>(k)] =
+                                dec.side_parents[static_cast<std::size_t>(k)];
+                        }
+                        width = std::max(width, n + 1 + dec.count);
+                    }
+                    continue;
+                }
                 const auto dec = choose_root_fork_sides(
                     drafts_[b][0], std::span<const std::int32_t>(cands, C), std::span<const float>(qs, C),
                     positions[b], r_, lane.sampling.seed, avail_root_fork);
@@ -6236,6 +6730,11 @@ private:
                 auto* tree_rows_host = reinterpret_cast<ops::SpeculativeTreeRow*>(spec_host(spec_layout_.tree_rows));
                 if (row_is_dual_chain_[b]) {
                     build_dual_chain_tree_row(tree_rows_host[b], n, row_is_tree_[b] ? tree_side_count_[b] : 0);
+                } else if (dflash_round_ && !from_ngram_[b] && row_is_tree_[b]) {
+                    const std::int32_t sides = tree_side_count_[b];
+                    build_lite_tree_row(tree_rows_host[b], n,
+                                        std::span<const std::int32_t>(tree_side_parents_[b].data(),
+                                                                      static_cast<std::size_t>(sides)));
                 } else {
                     build_root_fork_tree_row(tree_rows_host[b], n, row_is_tree_[b] ? tree_side_count_[b] : 0);
                 }
@@ -6347,7 +6846,7 @@ private:
                 !c_.lossless && grammar_ != nullptr &&
                 grammar_->forbidden_token(static_cast<std::size_t>(b)).token >= 0;
             need_target = !(s_cfg.temperature > 0.0F) && s_cfg.presence_penalty == 0.0F &&
-                          s_cfg.frequency_penalty == 0.0F && !has_forbidden;
+                          s_cfg.frequency_penalty == 0.0F && !runtime::dry_active(s_cfg) && !has_forbidden;
         }
         if (need_target) { ops::argmax(logits, target, token_domain_, s); }
         if (constrained) { constrain(logits, &target); }
@@ -6359,9 +6858,15 @@ private:
         }
         auto* configs        = static_cast<ops::SamplingConfig*>(host_configs_.data());
         bool any_branch_gate = false;
+        const bool prestaged_dry = verify_dry_prestaged_;
+        verify_dry_prestaged_    = false;
         for (std::int32_t b = 0; b < batch; ++b) {
-            configs[b]      = lanes_[lanes[b]].sampling;
-            configs[b].mask = grammar_mask(static_cast<std::size_t>(b), drafts_[b]);
+            configs[b]                 = lanes_[lanes[b]].sampling;
+            const DrySpec dry          = prestaged_dry ? staged_verify_dry_[static_cast<std::size_t>(b)]
+                                                       : lane_dry_list(lanes[b], drafts_[b]);
+            configs[b].dry             = dry.ptr;
+            configs[b].dry_multi_column = dry.multi_column;
+            configs[b].mask            = grammar_mask(static_cast<std::size_t>(b), drafts_[b]);
             if (!c_.lossless && grammar_ != nullptr) {
                 const auto ft                    = grammar_->forbidden_token(static_cast<std::size_t>(b));
                 configs[b].forbidden_token       = ft.token;
@@ -6396,8 +6901,9 @@ private:
         // A sampled row's DFlash2 drafts were drawn from the selector's laws: such a round verifies
         // by sparse rejection sampling with them (greedy rows' laws are one-hot, n-gram rows' copies
         // one-hot too). A round of greedy rows drafted deterministically and takes the greedy Op.
-        bool dflash_sampled = false;
-        if (std::exchange(dflash_round_, false)) {
+        const bool was_dflash = std::exchange(dflash_round_, false);
+        bool dflash_sampled   = false;
+        if (was_dflash) {
             for (std::int32_t b = 0; b < batch; ++b) {
                 dflash_sampled = dflash_sampled || (sampled_dflash_drafts_ && lanes_[lanes[b]].sampling.temperature > 0.0F);
             }
@@ -6407,7 +6913,7 @@ private:
         if (tree_round) {
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
             Tensor candidates, q;
-            if (dflash_sampled) {
+            if (was_dflash) {
                 const auto [at_candidates, at_q] = dflash2_verify_planes(batch, K, true);
                 candidates                       = Tensor(dflash_device(at_candidates), DType::I32, {C, K, batch});
                 q                                = Tensor(dflash_device(at_q), DType::FP32, {C, K, batch});
@@ -6628,7 +7134,8 @@ private:
                     stats.tree_side_accepted_tokens += static_cast<std::uint64_t>(A - accepted_branch + 1);
                 }
             }
-            const std::uint64_t chain_A = accepted_branch > 0 ? 0ULL : static_cast<std::uint64_t>(A);
+            const std::uint64_t chain_A =
+                accepted_branch > 0 ? static_cast<std::uint64_t>(accepted_branch - 1) : static_cast<std::uint64_t>(A);
             if (!from_ngram_[b]) {
                 const std::uint64_t nn =
                     stitched_ngram_[b] ? static_cast<std::uint64_t>(neural_draft_count_[b]) : n;
@@ -6655,6 +7162,9 @@ private:
                     const auto verified = static_cast<std::uint32_t>(nn);
                     const auto taken    = static_cast<std::uint32_t>(neural_A);
                     lane.dflash_calibration.observe(confidences, verified, taken, kAcceptanceWeight);
+                    if (kAdaptiveGamma && !options_.auto_draft_length && lanes.size() == 1) {
+                        lane.gamma_downshift.observe(verified, taken);
+                    }
                     const bool row_dflash_sampled =
                         sampled_dflash_drafts_ && lane.sampling.temperature > 0.0F;
                     (row_dflash_sampled ? dflash_sampled_process_calibration_ : dflash_process_calibration_)
@@ -6909,6 +7419,77 @@ private:
         diagnostic(line, DiagnosticLevel::Debug);
     }
 
+    // Serve-time candidate pruning and optional exact-argmax miss counts per screened head, every 10s
+    // (or on idle release / destruction).
+    void report_screened_heads(bool force) noexcept {
+        if (screened_counters_.p == nullptr) { return; }
+        if (!options_.diagnostics.callback && !screened_head_audit_) { return; }
+        const auto emit_deltas = [&] {
+            const auto* host = static_cast<const ops::ScreenedHeadCounters*>(screened_stats_host_.data());
+            constexpr std::array<const char*, 2> kHeadNames{"proposal_head", "lm_head"};
+            for (std::size_t i = 0; i < 2; ++i) {
+                const ops::ScreenedHeadCounters& cur  = host[i];
+                ops::ScreenedHeadCounters& prev       = screened_prev_[i];
+                if (cur.columns <= prev.columns) { continue; }
+                const unsigned long long d_cols   = cur.columns - prev.columns;
+                const unsigned long long d_cand   = cur.list_candidates - prev.list_candidates;
+                const unsigned long long d_resc   = cur.rescored - prev.rescored;
+                const unsigned long long d_margin = cur.margin_dropped - prev.margin_dropped;
+                const unsigned long long d_cap    = cur.cap_dropped - prev.cap_dropped;
+                const unsigned long long d_aud    = cur.audited_columns - prev.audited_columns;
+                const unsigned long long d_miss   = cur.candidate_misses - prev.candidate_misses;
+                const unsigned long long d_top1   = cur.top1_mismatches - prev.top1_mismatches;
+                prev                              = cur;
+                char text[384];
+                const double avg_resc = static_cast<double>(d_resc) / static_cast<double>(d_cols);
+                if (d_aud > 0) {
+                    const double miss_pct = 100.0 * static_cast<double>(d_miss) / static_cast<double>(d_aud);
+                    std::snprintf(text, sizeof(text),
+                                  "screened head (%s): %llu cols, %llu rescored (%.1f/col), dropped %llu by margin "
+                                  "and %llu by rescored cap (of %llu CTA-list candidates); exact argmax outside "
+                                  "candidates %llu/%llu (%.3f %%), top-1 mismatch %llu/%llu",
+                                  kHeadNames[i], d_cols, d_resc, avg_resc, d_margin, d_cap, d_cand, d_miss, d_aud,
+                                  miss_pct, d_top1, d_aud);
+                    diagnostic(text, DiagnosticLevel::Info);
+                } else {
+                    std::snprintf(text, sizeof(text),
+                                  "screened head (%s): %llu cols, %llu rescored (%.1f/col), dropped %llu by margin "
+                                  "and %llu by rescored cap (of %llu CTA-list candidates)",
+                                  kHeadNames[i], d_cols, d_resc, avg_resc, d_margin, d_cap, d_cand);
+                    diagnostic(text, DiagnosticLevel::Debug);
+                }
+            }
+        };
+        try {
+            if (force) {
+                if (cudaStreamSynchronize(device_.stream) != cudaSuccess) { return; }
+                if (cudaMemcpy(screened_stats_host_.data(), screened_counters_.p,
+                               2 * sizeof(ops::ScreenedHeadCounters), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    return;
+                }
+                screened_stats_inflight_ = false;
+                screened_reported_       = Clock::now();
+                emit_deltas();
+                return;
+            }
+            if (screened_stats_inflight_ && cudaEventQuery(screened_stats_ready_) == cudaSuccess) {
+                screened_stats_inflight_ = false;
+                emit_deltas();
+            }
+            const auto now = Clock::now();
+            if (!screened_stats_inflight_ && screened_stats_ready_ != nullptr &&
+                now - screened_reported_ >= std::chrono::seconds(10)) {
+                screened_reported_ = now;
+                if (cudaMemcpyAsync(screened_stats_host_.data(), screened_counters_.p,
+                                    2 * sizeof(ops::ScreenedHeadCounters), cudaMemcpyDeviceToHost,
+                                    device_.stream) == cudaSuccess &&
+                    cudaEventRecord(screened_stats_ready_, device_.stream) == cudaSuccess) {
+                    screened_stats_inflight_ = true;
+                }
+            }
+        } catch (...) {}
+    }
+
     std::int32_t* mtp_host(std::size_t offset) const { return static_cast<std::int32_t*>(mtp_host_.data()) + offset; }
     std::int32_t* mtp_device(std::size_t offset) const { return static_cast<std::int32_t*>(mtp_device_.p) + offset; }
     Tensor saved_column(std::uint32_t lane) const {
@@ -7079,6 +7660,12 @@ private:
                                                  dim(c_.moe.experts), dim(c_.moe.top_k), prior_dense_equiv(),
                                                  prior_mtp_step_cost());
         }
+        // The Wallawalla47 model's rows cycles: a round of as many rows as the previous one measures it.
+        if (kUpstreamMultiRowModel && rows_last_ >= 2 && batch == rows_last_) {
+            record_rows_cycle(rows_last_, rows_last_width_,
+                              std::chrono::duration<double>(start - last_round_start_).count());
+            rows_last_ = 0;
+        }
         last_round_start_      = start;
         last_round_verify_k_   = -1;
         last_round_draft_exec_ = 0;
@@ -7130,7 +7717,14 @@ private:
         for (std::int32_t b = 0; b < batch; ++b) {
             if (!lanes_[lanes[b]].mtp_live) { return 0; }
         }
-        const std::int32_t most = std::min(kMultiRowMaxDrafts, mtp_k_);
+        if (kUpstreamMultiRowModel) {
+            return mtp_rows_length(std::span<const std::uint32_t>(lanes.data(), static_cast<std::size_t>(batch)),
+                                   batch);
+        }
+        // A round never past kRowsMaxColumns columns: past 8 a call leaves the narrow decode routes (the upstream's
+        // rows cap, 2026-12-04; the same rule here), so K stays within kRowsMaxColumns / batch - 1 a row.
+        const std::int32_t most = std::max(
+            0, std::min({kMultiRowMaxDrafts, mtp_k_, kRowsMaxColumns / batch - 1}));
         if (!options_.auto_draft_length || most <= 0) { return std::max(0, most); }
         std::int32_t best         = 0;
         double best_score         = static_cast<double>(batch);
@@ -7164,6 +7758,72 @@ private:
             }
         }
         if (++pair_policy_rounds_ % kProbeInterval == 0) { best = std::min(best + 1, most); }
+        return best;
+    }
+
+    // Wallawalla47's measured-cost model (kUpstreamMultiRowModel): rows_ceiling/rows_cost/
+    // record_rows_cycle/mtp_rows_length as the upstream writes them, the priors the 5090's until each
+    // (rows, width) pair has kRowsTimeSamples cycles recorded by the decode.
+    [[nodiscard]] std::int32_t rows_ceiling(std::int32_t rows) const noexcept {
+        return std::max(0, std::min(neural_k(), kRowsMaxColumns / rows - 1));
+    }
+    [[nodiscard]] double rows_cost(std::int32_t rows, std::int32_t width) const noexcept {
+        if (width <= 1) { return 1.0; }
+        const RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+        const auto w        = static_cast<std::size_t>(width);
+        if (c.samples[1] >= kRowsTimeSamples && c.samples[w] >= kRowsTimeSamples && c.seconds[1] > 0.0) {
+            return c.seconds[w] / c.seconds[1];
+        }
+        const auto r = static_cast<std::size_t>(rows);
+        if (r < kRowsCostPrior.size() && w < kRowsCostPrior[0].size() && kRowsCostPrior[r][w] > 0.0) {
+            return kRowsCostPrior[r][w];
+        }
+        return 1.0 + 0.45 * static_cast<double>(width - 1);
+    }
+    void record_rows_cycle(std::int32_t rows, std::int32_t width, double seconds) {
+        if (rows < 1 || rows > kRowsRowLimit || width < 1 || width > kRowsColumnLimit) { return; }
+        RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+        auto& mean    = c.seconds[static_cast<std::size_t>(width)];
+        auto& n       = c.samples[static_cast<std::size_t>(width)];
+        if (n >= kRowsTimeSamples ? seconds > kRowsGapRatio * mean : seconds > kRowsFirstCycleSeconds) { return; }
+        mean = n == 0 ? seconds : n < kRowsTimeSamples ? mean + (seconds - mean) / static_cast<double>(n + 1)
+                                                       : (1.0 - kRowsTimeWeight) * mean + kRowsTimeWeight * seconds;
+        n    = std::min<std::uint32_t>(n + 1U, 1U << 30);
+    }
+    std::int32_t mtp_rows_length(std::span<const std::uint32_t> lanes, std::int32_t rows) {
+        const std::int32_t cap = rows_ceiling(rows);
+        bool live              = false;
+        for (const std::uint32_t lane : lanes) { live = live || drafter_live(lanes_[lane]); }
+        if (!live || cap <= 0) { return 0; }
+        if (!options_.auto_draft_length) { return cap; }
+        RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+        if (c.samples[1] < kRowsTimeSamples && ++c.gated % kRowsProbe == 0) {
+            ++c.plain;
+            ++c.widths[1];
+            return 0;
+        }
+        std::array<double, kMaximumConcurrency> reach{};
+        reach.fill(1.0);
+        double tokens = static_cast<double>(rows), best_score = tokens, best_drafting = 0.0;
+        std::int32_t best = 0;
+        for (std::int32_t k = 1; k <= cap; ++k) {
+            for (std::int32_t b = 0; b < rows; ++b) {
+                const Lane& lane = lanes_[lanes[static_cast<std::size_t>(b)]];
+                if (!drafter_live(lane)) { continue; }
+                auto& r = reach[static_cast<std::size_t>(b)];
+                r *= lane.mtp_accept[static_cast<std::size_t>(k - 1)];
+                tokens += r;
+            }
+            const double score = tokens / rows_cost(rows, 1 + k);
+            best_drafting      = std::max(best_drafting, score);
+            if (score > best_score) { best_score = score; best = k; }
+        }
+        const double gain   = best_drafting / static_cast<double>(rows);
+        const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.rounds + 1));
+        c.gain              = c.rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
+        if (++c.rounds % kProbeInterval == 0) { best = std::min(best + 1, cap); }
+        if (best == 0) { ++c.plain; }
+        ++c.widths[static_cast<std::size_t>(1 + best)];
         return best;
     }
 
@@ -7237,16 +7897,12 @@ private:
             ext_tail.resize(hist_keep + drafts_[b].size());
             std::copy(lane.history.end() - static_cast<std::ptrdiff_t>(hist_keep), lane.history.end(), ext_tail.begin());
             std::copy(drafts_[b].begin(), drafts_[b].end(), ext_tail.begin() + static_cast<std::ptrdiff_t>(hist_keep));
-            const std::uint32_t stitch_min = std::min<std::uint32_t>(options_.ngram_min_match, 5U);
+            const std::uint32_t stitch_min = options_.ngram_min_match;
             auto match                     = lane.proposer->propose(ext_tail, max_stitch, stitch_min);
             if (cross_request_proposer_ && match.tokens.empty()) {
-                const std::uint32_t cross_stitch_min = std::max<std::uint32_t>(stitch_min, 6U);
-                match = cross_request_proposer_->propose(ext_tail, max_stitch, cross_stitch_min);
+                match = cross_request_proposer_->propose(ext_tail, max_stitch, stitch_min);
             }
             if (match.tokens.empty()) { continue; }
-            if (!(match.matched >= 8U || (match.matched >= 6U && (match.occurrences >= 2U || match.distance <= 2048U)))) {
-                continue;
-            }
             const std::int32_t prefix_len = extents[b];
             double prefix_reach = 1.0, prefix_exp_tok = 1.0;
             if (is_dflash2) {
@@ -7427,7 +8083,9 @@ private:
         if (sampled) {
             auto* configs = reinterpret_cast<ops::SamplingConfig*>(mtp_host(mtp_io_.configs));
             for (std::size_t b = 0; b < lanes.size(); ++b) {
-                configs[b] = lanes_[lanes[b]].sampling;
+                configs[b]                  = lanes_[lanes[b]].sampling;
+                configs[b].dry              = lane_dry_list(lanes[b], stream);
+                configs[b].dry_multi_column = 0;
                 if (configs[b].temperature > 0.0F) {
                     const float pen   = std::fabs(configs[b].presence_penalty) + std::fabs(configs[b].frequency_penalty);
                     const float scale = pen > 0.0F ? std::min(1.0F, 0.88F + 0.08F * pen) : 0.88F;
@@ -7640,18 +8298,166 @@ private:
     }
 
     // Samples the next token of each row from compact screened-head candidates or read_logits into pending_tokens_.
-    void sample(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> positions, bool compact = false) {
+    // Builds the per-token breaker mask (once) from the tokenizer: a token whose text carries a
+    // newline, quote or punctuation is a sequence breaker, as llama.cpp's DRY reads them, so a
+    // match never crosses one.
+    void ensure_dry_breakers() {
+        if (dry_breakers_built_) { return; }
+        dry_breakers_.assign(static_cast<std::size_t>(token_domain_), 0);
+        const auto& tokenizer = parameters_.model.resources().tokenizer;
+        if (tokenizer) {
+            static constexpr std::string_view kBreakers[] = {
+                "\n", ":", "\"", "*", "+", "-", "/", "(", ")", "[", "]", "{", "}", "=", ",", ".", ";"};
+            for (std::int32_t id = 0; id < token_domain_; ++id) {
+                std::string_view text;
+                try {
+                    text = tokenizer->decode_token_bytes(id);
+                } catch (const std::exception&) {
+                    continue;
+                }
+                for (const auto breaker : kBreakers) {
+                    if (text.find(breaker) != std::string_view::npos) {
+                        dry_breakers_[static_cast<std::size_t>(id)] = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        dry_breakers_built_ = true;
+    }
+
+    struct DrySpec {
+        const std::int32_t* ptr   = nullptr;
+        std::int32_t multi_column = 0;
+    };
+
+    // The lane's DRY list for this step's sampling, or null when DRY is off (the default). The list
+    // is built from the output history only (the prompt's own repeats are not the loop).
+    const std::int32_t* lane_dry_list(std::uint32_t lane_index, cudaStream_t stream) {
+        const Lane& lane = lanes_[lane_index];
+        if (!runtime::dry_active(lane.sampling)) { return nullptr; }
+        ensure_dry_breakers();
+        // A commit appends history; a new binding changes the epoch.
+        if (!dry_memo_valid_[lane_index] || dry_memo_epoch_[lane_index] != lane.epoch ||
+            dry_memo_size_[lane_index] != lane.history.size()) {
+            const std::size_t begin = std::min<std::size_t>(lane.prompt_tokens, lane.history.size());
+            const std::span<const TokenId> output(lane.history.data() + begin, lane.history.size() - begin);
+            runtime::dry_penalties(output, lane.sampling.dry_penalty_last_n,
+                                   lane.sampling.dry_allowed_length, lane.sampling.dry_base,
+                                   lane.sampling.dry_multiplier, dry_breakers_, dry_scratch_, dry_out_);
+            auto* host = static_cast<std::int32_t*>(dry_host_.data()) + lane_index * dry_stride_;
+            const std::size_t count = dry_out_.size();
+            if (1 + 2 * count > dry_stride_) { throw std::logic_error("DRY list exceeds token domain"); }
+            host[0]               = static_cast<std::int32_t>(count);
+            auto* amounts         = reinterpret_cast<float*>(host + 1 + count);
+            for (std::size_t i = 0; i < count; ++i) {
+                host[1 + i] = dry_out_[i].token;
+                amounts[i]  = dry_out_[i].penalty;
+            }
+            upload_pinned(static_cast<std::int32_t*>(dry_list_.p) + lane_index * dry_stride_, host,
+                          (1 + 2 * count) * sizeof(std::int32_t), stream);
+            dry_memo_epoch_[lane_index] = lane.epoch;
+            dry_memo_size_[lane_index]  = lane.history.size();
+            dry_memo_valid_[lane_index] = 1;
+        }
+        return static_cast<const std::int32_t*>(dry_list_.p) + lane_index * dry_stride_;
+    }
+
+    // Per-column DRY lists for linear speculative verification (columns 0..drafts.size()):
+    // [off_0..off_K, count_0, tokens_0..., amounts_0..., ...]. When multi-column packing would
+    // exceed `dry_stride_`, `*extents_out` / `*drafts_out` are truncated to the columns that fit
+    // (or cleared to fall back to single-column DRY, which always fits in `1 + 2 * token_domain_`).
+    DrySpec pack_lane_dry_list(std::uint32_t lane_index, std::vector<TokenId>& drafts_vec,
+                               std::int32_t* extent_out, cudaStream_t stream) {
+        const Lane& lane = lanes_[lane_index];
+        if (!runtime::dry_active(lane.sampling)) { return {}; }
+        if (drafts_vec.empty()) { return {lane_dry_list(lane_index, stream), 0}; }
+        ensure_dry_breakers();
+        const std::size_t begin = std::min<std::size_t>(lane.prompt_tokens, lane.history.size());
+        dry_seq_.assign(lane.history.data() + begin, lane.history.data() + lane.history.size());
+
+        const std::size_t cols = 1 + drafts_vec.size();
+        auto* host             = static_cast<std::int32_t*>(dry_host_.data()) + lane_index * dry_stride_;
+        std::size_t offset     = cols;
+        std::size_t packed_cols = cols;
+        for (std::size_t c = 0; c < cols; ++c) {
+            if (c > 0) { dry_seq_.push_back(drafts_vec[c - 1]); }
+            runtime::dry_penalties(dry_seq_, lane.sampling.dry_penalty_last_n,
+                                   lane.sampling.dry_allowed_length, lane.sampling.dry_base,
+                                   lane.sampling.dry_multiplier, dry_breakers_, dry_scratch_, dry_out_);
+            const std::size_t count     = dry_out_.size();
+            const std::size_t col_words = 1 + 2 * count;
+            if (offset + col_words > dry_stride_) {
+                if (c <= 1) {
+                    drafts_vec.clear();
+                    if (extent_out != nullptr) { *extent_out = 0; }
+                    return {lane_dry_list(lane_index, stream), 0};
+                }
+                packed_cols = c;
+                drafts_vec.resize(c - 1);
+                if (extent_out != nullptr) { *extent_out = static_cast<std::int32_t>(c - 1); }
+                break;
+            }
+            host[c]       = static_cast<std::int32_t>(offset);
+            host[offset]  = static_cast<std::int32_t>(count);
+            auto* tokens  = host + offset + 1;
+            auto* amounts = reinterpret_cast<float*>(host + offset + 1 + count);
+            for (std::size_t i = 0; i < count; ++i) {
+                tokens[i]  = dry_out_[i].token;
+                amounts[i] = dry_out_[i].penalty;
+            }
+            offset += col_words;
+        }
+        (void)packed_cols;
+        // Device buffer now holds the multi-column layout rather than the single-column memo.
+        dry_memo_valid_[lane_index] = 0;
+        auto* dev                   = static_cast<std::int32_t*>(dry_list_.p) + lane_index * dry_stride_;
+        upload_pinned(dev, host, offset * sizeof(std::int32_t), stream);
+        return {dev, 1};
+    }
+
+    DrySpec lane_dry_list(std::uint32_t lane_index, std::vector<TokenId>& drafts_vec) {
+        return pack_lane_dry_list(lane_index, drafts_vec, nullptr, device_.stream);
+    }
+
+    void prestage_verify_dry(std::span<const std::uint32_t> lanes, std::span<std::int32_t> extents,
+                             std::int32_t& width) {
+        verify_dry_prestaged_ = false;
+        staged_verify_dry_.fill({});
+        if (width <= 1) { return; }
+        const auto batch = static_cast<std::int32_t>(lanes.size());
+        bool any_dry     = false;
+        for (std::int32_t b = 0; b < batch; ++b) {
+            if (runtime::dry_active(lanes_[lanes[b]].sampling)) {
+                any_dry = true;
+                break;
+            }
+        }
+        if (!any_dry) {
+            verify_dry_prestaged_ = true;
+            return;
+        }
+        std::int32_t widest = 1;
+        for (std::int32_t b = 0; b < batch; ++b) {
+            staged_verify_dry_[static_cast<std::size_t>(b)] =
+                pack_lane_dry_list(lanes[b], drafts_[b], &extents[b], device_.stream);
+            widest = std::max(widest, 1 + extents[b]);
+        }
+        width                 = widest;
+        verify_dry_prestaged_ = true;
+    }
+
+
+    bool stage_sampling_configs(std::span<const std::uint32_t> lanes) {
         const cudaStream_t s = device_.stream;
         const auto batch     = static_cast<std::int32_t>(lanes.size());
-        // The sampler reads the FP32 logits, or BF16 (design §16.5); a constraint masks them in place (the prompt
-        // readout has read them first).
-        Tensor logits = read_logits(batch);
-        auto* configs          = static_cast<ops::SamplingConfig*>(host_configs_.data());
-        auto* sample_positions = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.positions);
-        bool any_branch_gate   = false;
+        auto* configs        = static_cast<ops::SamplingConfig*>(host_configs_.data());
+        bool any_branch_gate = false;
         for (std::int32_t b = 0; b < batch; ++b) {
-            configs[b]          = lanes_[lanes[b]].sampling;
-            configs[b].mask     = grammar_mask(static_cast<std::size_t>(b), {});
+            configs[b]                  = lanes_[lanes[b]].sampling;
+            configs[b].dry              = lane_dry_list(lanes[b], s);
+            configs[b].dry_multi_column = 0;
+            configs[b].mask             = grammar_mask(static_cast<std::size_t>(b), {});
             if (!c_.lossless && grammar_ != nullptr) {
                 const auto ft                    = grammar_->forbidden_token(static_cast<std::size_t>(b));
                 configs[b].forbidden_token       = ft.token;
@@ -7661,10 +8467,25 @@ private:
                 configs[b].branch_mask_words     = branch_tool >= 0 ? const_cast<std::uint32_t*>(configs[b].mask.words) : nullptr;
                 any_branch_gate = any_branch_gate || branch_tool >= 0;
             }
-            sample_positions[b] = positions[b];
         }
         upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);
-        upload_pinned(sample_pos_.p, sample_positions, 4ULL * batch, s);
+        return any_branch_gate;
+    }
+
+    // Samples the next token of each row from compact screened-head candidates or read_logits into pending_tokens_.
+    void sample(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> positions, SampleCall call = {}) {
+        const cudaStream_t s = device_.stream;
+        const auto batch     = static_cast<std::int32_t>(lanes.size());
+        // The sampler reads the FP32 logits, or BF16 (design §16.5); a constraint masks them in place (the prompt
+        // readout has read them first).
+        Tensor logits        = read_logits(batch);
+        bool any_branch_gate = call.any_branch_gate;
+        if (!call.prestaged) {
+            any_branch_gate        = stage_sampling_configs(lanes);
+            auto* sample_positions = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.positions);
+            for (std::int32_t b = 0; b < batch; ++b) { sample_positions[b] = positions[b]; }
+            upload_pinned(sample_pos_.p, sample_positions, 4ULL * batch, s);
+        }
         const bool constrained = stage_constraints(lanes, 1);
         if (constrained) { constrain(logits, nullptr); }
         if (any_branch_gate) {
@@ -7672,8 +8493,10 @@ private:
                                               static_cast<const ops::SamplingConfig*>(configs_.p), s);
         }
         Tensor out(sampled_.p, DType::I32, {batch});
-        Tensor logical(sample_pos_.p, DType::I32, {batch});
-        if (compact && !constrained) {
+        Tensor logical(call.prestaged ? static_cast<void*>(static_cast<std::byte*>(io_device_.p) + io_layout_.positions)
+                                      : sample_pos_.p,
+                       DType::I32, {batch});
+        if (call.compact && !constrained) {
             const Tensor c_ids(compact_ids_.p, DType::I32, {kCompactCap, batch});
             const Tensor c_logits(compact_logits_.p, DType::FP32, {kCompactCap, batch});
             const Tensor c_counts(compact_counts_.p, DType::I32, {batch});
@@ -8014,7 +8837,16 @@ private:
         };
         if (target - backed < need - pool_->available_pages()) { return refused("its capacity", ""); }
         const std::lock_guard<std::mutex> lock(vram_mutex_);
-        const std::size_t added    = kv_mapped_bytes(plan_, target) - kv_vmm_->mapped_bytes();
+        // The bytes map_kv(target) will map: the chunks the target needs that are not mapped yet. Chunks an earlier
+        // failed growth kept (below) can sit in some planes while another plane still lacks one, so the difference of
+        // the two totals is not that amount (and wrapped below zero when a smaller target followed).
+        std::size_t added = 0;
+        {
+            const auto chunks = kv_chunks(plan_, target);
+            for (std::size_t c = 0; c < chunks.size(); ++c) {
+                if (chunks[c] != 0 && !kv_vmm_->mapped(c)) { added += kKvChunkBytes; }
+            }
+        }
         const std::uint64_t stride = residency_->frame_bytes();
         const std::uint32_t frames = residency_->frames();
         // Memory the sizing function would give the frames anyway comes first; the rest is taken from
@@ -8185,6 +9017,15 @@ private:
     // (TokenMaskProvider); the sampler and draft acceptance read them through the row's sampling
     // config. Sampling and acceptance run on the host-launched path after each forward, where every
     // row's drafts are known, so no graph split is needed.
+    // Sized for single-column worst case (1 + 2 * token_domain, <= 15.2 MiB pinned host across
+    // 8 lanes inside kProgramPinnedAllowance). Multi-column speculative verification shares the
+    // same per-lane stride and caps draft width before verify() if packed columns ever fill it.
+    static std::size_t dry_stride(std::int32_t token_domain) noexcept {
+        return 1ULL + 2ULL * static_cast<std::size_t>(token_domain);
+    }
+    static std::size_t dry_bytes(std::int32_t token_domain, std::int32_t lanes) noexcept {
+        return sizeof(std::int32_t) * dry_stride(token_domain) * static_cast<std::size_t>(lanes);
+    }
     static std::size_t grammar_mask_bytes(std::int32_t token_domain, std::int32_t lanes, std::int32_t width) noexcept {
         return 4ULL * ((static_cast<std::size_t>(token_domain) + 31) / 32) * static_cast<std::size_t>(width) *
                static_cast<std::size_t>(lanes);
@@ -8251,6 +9092,23 @@ private:
     PinnedHostBuffer io_host_{1}, host_sampled_{1}, host_configs_{1};
     PinnedHostBuffer penalty_host_{1};    // a lane's penalty counts, staged for upload_pinned
     PinnedHostBuffer constraint_pinned_{1}; // constraint_'s image: the staged parts, for upload_pinned
+    // DRY (llama.cpp's sequence-aware repetition penalty): the per-lane device list and its pinned
+    // staging, and the per-token breaker mask (built once, when a request first enables DRY).
+    std::size_t dry_stride_ = 0; // count + tokens + amounts, in 32-bit words
+    PinnedHostBuffer dry_host_{1};
+    DeviceBuffer dry_list_;
+    // The per-lane memo of the DRY list lane_dry_list built: the binding epoch and the history size
+    // it was built from (a round's several samplers reuse it; a commit or a new binding misses).
+    std::vector<std::uint64_t> dry_memo_epoch_;
+    std::vector<std::size_t> dry_memo_size_;
+    std::vector<std::uint8_t> dry_memo_valid_;
+    std::vector<std::uint8_t> dry_breakers_;
+    bool dry_breakers_built_ = false;
+    runtime::DryScratch dry_scratch_;
+    std::vector<runtime::DryPenalty> dry_out_;
+    std::vector<TokenId> dry_seq_;
+    std::array<DrySpec, kMaximumConcurrency> staged_verify_dry_{};
+    bool verify_dry_prestaged_ = false;
     IoLayout io_layout_;
     std::unique_ptr<LinearAttentionStatePool> gdn_;
     prefix::KvPageGeometry kv_geometry_;
@@ -8292,6 +9150,33 @@ private:
     ExpertResidency::FrameLease work_lease_; // the wide arena lent alone (no stream lease)
     DeviceBuffer wide_fallback_;             // the wide arena when nothing could be lent
     std::unique_ptr<WorkspaceArena> wide_arena_; // the arena swapped with *work_ around a wide call
+    // Layer-stepped prefill (prefill_layer_steps): a private
+    // copy of one call's io image and the residual every step shares, allocated only when the switch is
+    // set. The first landed step is the whole call (bit-identical to run()); partial steps land next.
+    std::unique_ptr<DeviceBuffer> step_area_;
+    std::size_t step_io_bytes_ = 0, step_residual_bytes_ = 0;
+    std::int32_t step_layers_ = 0;
+    static_assert(sizeof(PreparedCall) > 0);
+    // The layer-stepped call in progress: one lane's staged batch against the private io copy, its
+    // residual and the next layer to run. Abandoned on release/pause or another lane's prefill turn.
+    struct StepCall {
+        bool active      = false;
+        std::uint32_t lane = 0;
+        std::uint32_t call_index = 0;
+        std::int32_t begin = 0, width = 0;
+        std::int32_t next_layer = 0;
+        std::size_t promotions  = 0;
+        bool last               = false;
+        Clock::time_point started{};
+        Clock::time_point step_started{};
+        // The batch's host slot/table row must stay this lane's for the call's lifetime: host_lanes_
+        // (which io_batch points the batch at) is rewritten by other lanes' staging between steps, and
+        // the prefill GDN path reads host_slots[0] host-side to pick the recurrent state slot.
+        std::int32_t host_slot = 0;
+        std::unique_ptr<PreparedCall> call;
+        std::optional<execution::MtpChunk> chunk;
+    };
+    StepCall step_;
     ExpertStream::Stats stream_at_lease_;
     execution::Forward::SplitStats split_at_lease_;
 
@@ -8372,9 +9257,13 @@ private:
     // would after chunk-major calls) by opening a staged capture each; committed by walk_commit_taps.
     void walk_plan_taps(Lane& lane);
     void walk_capture(std::size_t chunk, std::uint32_t layer);
+    // Commits the span's staged taps; a failure part-way abandons the rest (walk_abandon_taps).
     void walk_commit_taps(Lane& lane);
     void walk_enqueue(std::uint32_t to_layer);
     void walk_abandon() noexcept;
+    // The span's taps still staged go back (their Host-tier slabs and events), whether or not the walk is active:
+    // a walk that failed before it began, or after it ended in walk_commit_taps, holds them too.
+    void walk_abandon_taps() noexcept;
     std::unique_ptr<RouteTrace> trace_;
     std::unique_ptr<ops::offloaded_moe::CpuMissService> cpu_service_;
 
@@ -8489,6 +9378,7 @@ private:
     std::vector<DecodeGraph> screened_verify_graphs_, screened_verify_tail_graphs_;
     std::vector<DecodeGraph> tree_verify_graphs_, tree_verify_tail_graphs_;
     std::vector<DecodeGraph> screened_tree_verify_graphs_, screened_tree_verify_tail_graphs_;
+    std::array<std::array<DecodeGraph, 3>, 3> prefill_graphs_; // [1024,2048,4096][0:mid, 1:last, 2:screened]
     // The startup capture (capture_graph_set, candidates §23 NU-04):
     // whether it is capturing now (graphs upload instead of launching), whether it ran (a later capture is
     // reported), how many graphs it captured and the device memory they took.
@@ -8576,6 +9466,7 @@ private:
     // 0.25 / 0.40 / 0.50 against 0.31 after a 16K prompt 0.981 / 0.984 / 0.991 / 0.974 / 0.954x, at short context
     // 0.973 / 0.989 / 1.002 / 0.990 / 0.963x, on the struct fixture 0.982 / 0.988 / 0.993 / 1.016 / 1.019x.
     static inline const double kDFlashDraftCost = policy_double("INFERNIX_DFLASH_DRAFT_COST", 0.15);
+    static inline const bool kAdaptiveGamma     = temporary_switches::integer("INFERNIX_ADAPTIVE_GAMMA", 0, 0, 1) != 0;
     static constexpr double kDFlashProposalCost = 0.1;
     // The online draft cost (width_cost): sample decay (about 50 rounds), the rounds and the share of
     // K's variance (of the mean square) it needs, its ceiling, and the cycle that counts as a gap.
@@ -8626,7 +9517,7 @@ private:
     // TEMPORARY (INFERNIX_TMP_DFLASH2_ROWS=<n>, 4 by default), until its A/B: dflash2-pairs' rounds for up to n
     // rows (DFlash2 at C = 2: +28 % decode; with shared calibrated width up to kMultiRowMaxDrafts at C = 3..4,
     // multi-row rounds verify one DFlash2 proposal across all active rows instead of falling back to W = 1).
-    std::int32_t dflash2_rows_ = 4;
+    std::int32_t dflash2_rows_ = 8;
     // The screened head stays off the first token after the reasoning close (and a request's first):
     // INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0 turns the rule off (A/B).
     bool screened_turn_boundary_ = true;
@@ -8649,6 +9540,38 @@ private:
     // fast exit, and periodic probing in choose_multirow_draft_length, shared drafts at batch >= 3
     // amortize dense and MoE weight reads across the batch.
     static inline const double kMultiRowDrafts = policy_double("INFERNIX_MULTIROW_DRAFTS", 1.0);
+    // Wallawalla47's measured-cost model (INFERNIX_MULTIROW_MODEL=1): a round of n rows at W columns costs its
+    // measured cycle against a plain round's of n rows, with the 5090's priors until each width has samples. The
+    // analytic choose_multirow_draft_length stays the default; this is the A/B's alternative.
+    static inline const bool kUpstreamMultiRowModel = policy_double("INFERNIX_MULTIROW_MODEL", 0.0) > 0.5;
+    static constexpr std::int32_t kRowsMaxColumns         = 8;
+    static constexpr std::int32_t kRowsColumnLimit        = 16;
+    static constexpr std::int32_t kRowsRowLimit           = kRowsColumnLimit / 2;
+    static constexpr std::uint64_t kRowsProbe             = 8;
+    static constexpr double kRowsGainWeight               = 0.02;
+    static constexpr double kRowsGainFloor                = 0.95;
+    static constexpr std::uint64_t kRowsGateRounds        = 64;
+    static constexpr std::uint32_t kRowsTimeSamples       = 3;
+    static constexpr double kRowsTimeWeight               = 0.1;
+    static constexpr double kRowsGapRatio                 = 1.5;
+    static constexpr double kRowsFirstCycleSeconds        = 0.5;
+    static constexpr std::array<std::array<double, kRowsColumnLimit + 1>, kRowsRowLimit + 1> kRowsCostPrior{{
+        {},
+        {},
+        {0.0, 1.0, 1.37, 1.55, 1.89, 0.0, 0.0, 0.0, 0.0},
+        {0.0, 1.0, 1.36, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+        {0.0, 1.0, 1.44, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+    }};
+    struct RowsCycles {
+        std::array<double, kRowsColumnLimit + 1> seconds{};
+        std::array<std::uint32_t, kRowsColumnLimit + 1> samples{};
+        double gain          = 0.0;
+        std::uint64_t rounds = 0, gated = 0, plain = 0;
+        std::array<std::uint64_t, kRowsColumnLimit + 1> widths{};
+    };
+    std::array<RowsCycles, kRowsRowLimit + 1> rows_cycles_{};
+    std::int32_t rows_last_ = 0, rows_last_width_ = 0;
+    bool rows_last_drafted_ = false;
     std::uint64_t pair_policy_rounds_            = 0;
     bool plain_round_ = false;
 
@@ -8836,6 +9759,7 @@ private:
     std::array<bool, kMaximumConcurrency> row_is_dual_chain_{};
     std::array<std::int32_t, kMaximumConcurrency> tree_side_count_{};
     std::array<std::array<std::int32_t, kMaxDualChainSideLen>, kMaximumConcurrency> tree_side_tokens_{};
+    std::array<std::array<std::int32_t, kMaxDualChainSideLen>, kMaximumConcurrency> tree_side_parents_{};
     std::array<std::int32_t, kMaximumConcurrency> ngram_alt_token_{};
     std::array<float, kMaximumConcurrency> ngram_alt_q0_{};
     std::array<bool, kMaximumConcurrency> ngram_proposal_structural_{};
@@ -8890,6 +9814,15 @@ private:
     std::unique_ptr<prefix::PrefixCache> prefix_;
     std::uint64_t next_capture_ = 0;
     std::array<std::span<const cudaEvent_t>, 2> next_waits_{};
+
+    DeviceBuffer screened_counters_;
+    DeviceBuffer screened_audit_logits_;
+    bool screened_head_audit_ = false;
+    PinnedHostBuffer screened_stats_host_{2 * sizeof(ops::ScreenedHeadCounters)};
+    cudaEvent_t screened_stats_ready_ = nullptr;
+    bool screened_stats_inflight_     = false;
+    Clock::time_point screened_reported_{};
+    std::array<ops::ScreenedHeadCounters, 2> screened_prev_{};
 
     // Last: its thread reads the source, the control law and the residency, so it stops first.
     std::unique_ptr<VramMonitor> monitor_;

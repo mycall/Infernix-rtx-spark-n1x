@@ -82,11 +82,24 @@ std::uint64_t ProgramImpl::vision_lendable() const noexcept {
     if (residency_ && residency_->frames() > 0) {
         bytes = residency_->lendable_bytes();
     } else {
-        std::size_t free_bytes = 0, total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
-            constexpr std::size_t kHeadroom = 1ULL << 30;
-            bytes = free_bytes > kHeadroom ? static_cast<std::uint64_t>(free_bytes - kHeadroom) : 0U;
+        constexpr std::uint64_t kHeadroom = 1ULL << 30;
+        std::uint64_t reachable           = 0U;
+        if (vram_ != nullptr) {
+            try {
+                const VramSnapshot snap = vram_->query();
+                reachable               = static_cast<std::uint64_t>(snap.device_free) +
+                            (snap.integrated ? snap.reclaimable : 0U);
+            } catch (...) {
+                reachable = 0U;
+            }
         }
+        if (reachable == 0U) {
+            std::size_t free_bytes = 0, total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+                reachable = static_cast<std::uint64_t>(free_bytes);
+            }
+        }
+        bytes = reachable > kHeadroom ? reachable - kHeadroom : 0U;
     }
     return limit != 0 ? std::min(bytes, limit) : bytes;
 }
@@ -126,9 +139,7 @@ std::optional<BindingReservation> ProgramImpl::vision_lend(Lane& lane, std::uint
     // span or a wide call. For a window that does not fit they go back only when they hold every lent
     // frame, so the window then fits: a window that waits leaves them alone.
     if (has_cache && need > vision_lendable() && !walk_.active && !wide_active_ && need <= vision_lend_capacity()) {
-        const std::uint64_t returnable = static_cast<std::uint64_t>(stream_lease_.count) + stream_wide_lease_.count +
-                                         stream_walk_lease_.count + work_lease_.count;
-        if (residency_->stats().lent_frames == returnable) {
+        if (residency_->stats().lent_frames == returnable_frames()) {
             return_stream_lease();
             return_wide_work();
         }

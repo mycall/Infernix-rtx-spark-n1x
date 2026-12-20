@@ -327,8 +327,9 @@ __device__ __forceinline__ void speculative_sparse_warp_accept(
 // its expected accepted length. With P_c the processed target and Q_c the proposal law of
 // column c, p_0 = 1 and p_i = min(p_{i-1} P_{i-1}(d_{i-1}) / Q_{i-1}(d_{i-1}), 1) (0 for a draft
 // outside its candidates, which was not drawn from Q). Each prefix i < extent passes when
-// eta_i <= S_i / (S_i + 1 - p_i), S_i = sum_x max(p_i P_i(x) - Q_i(x), 0) over column i's support,
-// and the full chain when eta_extent <= p_extent; eta_i is (seed, L+i, SpeculativeBlockAccept, i),
+// eta_i < S_i / (S_i + 1 - p_i), S_i = sum_x max(p_i P_i(x) - Q_i(x), 0) over column i's support,
+// and the full chain when eta_extent < p_extent (eta on the 24-bit grid of [0, 1) passes with probability exactly
+// the threshold: a zero threshold passes nothing, not even a zero draw); eta_i is (seed, L+i, SpeculativeBlockAccept, i),
 // unique to the round, since tau depends on every eta_i and the token rule's (seed, L+i,
 // SpeculativeAccept, 0) would meet the next round again. The longest passing prefix tau is accepted:
 // a bonus from P_extent when it is the chain, else a correction from max(p_tau P_tau - Q_tau, 0) with
@@ -381,7 +382,7 @@ __device__ __forceinline__ void speculative_sparse_warp_block_accept(
         }
         const float eta = sampling_uniform(cfg.seed, old_length + i, kSamplePurposeSpeculativeBlockAccept,
                                            static_cast<unsigned>(i));
-        if (eta <= threshold) {
+        if (eta < threshold) {
             tau   = i;
             p_tau = p;
         }
@@ -442,7 +443,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_draft
     const std::int32_t* row_drafts  = drafts + row * k;
     std::int32_t* row_tokens        = licensed_tokens + row * cols;
     const Logit* row_logits = logits + static_cast<std::int64_t>(row) * cols * physical_rows;
-    const bool penalties = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool penalties = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f || cfg.dry != nullptr;
 
     if (!(cfg.temperature > 0.0f) && !penalties && cfg.mask.words == nullptr &&
         cfg.forbidden_token < 0) {
@@ -610,7 +611,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     if (col > extent) { return; }
     const SamplingConfig cfg = configs[row];
     const bool greedy        = !(cfg.temperature > 0.0f);
-    const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f || cfg.dry != nullptr;
     if (greedy && !penalties && cfg.mask.words == nullptr && cfg.forbidden_token < 0) {
         return;
     }
@@ -704,7 +705,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     std::int32_t* row_tokens        = licensed_tokens + row * cols;
     if (token_domain <= kSamplerTileItems) { return; }
     const bool greedy    = !(cfg.temperature > 0.0f);
-    const bool penalties = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool penalties = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f || cfg.dry != nullptr;
 
     if (greedy && !penalties && cfg.mask.words == nullptr && cfg.forbidden_token < 0) {
         const Logit* row_logits = logits + static_cast<std::int64_t>(row) * cols * physical_rows;
@@ -1412,7 +1413,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sampling_parti
     if (col >= speculative_tree_live_columns(tree, current_extents[row], k)) { return; }
     const SamplingConfig cfg = configs[row];
     const bool greedy        = !(cfg.temperature > 0.0f);
-    const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f || cfg.dry != nullptr;
     if (greedy && !penalties && cfg.mask.words == nullptr && cfg.forbidden_token < 0) {
         return;
     }
@@ -1466,7 +1467,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sampling_parti
             keys[item]      = sampling_sort_key(
                 (penalties || cfg.mask.words || cfg.forbidden_token >= 0)
                     ? sampling_adjusted_logit(raw, v, cfg, need_overlay ? overlay : nullptr,
-                                              need_overlay ? overlay_len : 0)
+                                              need_overlay ? overlay_len : 0, col)
                     : raw,
                 v);
         } else {
@@ -1516,7 +1517,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__
     const SamplingConfig cfg = configs[row];
     if (token_domain <= kSamplerTileItems) { return; }
     const bool greedy    = !(cfg.temperature > 0.0f);
-    const bool penalties = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool penalties = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f || cfg.dry != nullptr;
 
     if (greedy && !penalties && cfg.mask.words == nullptr && cfg.forbidden_token < 0) {
         if (tid < 32 && col == 0 && group == 0) {
@@ -1997,7 +1998,7 @@ __launch_bounds__(64) __global__ void speculative_accept_compact_sparse_tree_ker
     const std::int32_t* row_drafts = drafts + row * k;
 
     const bool greedy    = !(cfg.temperature > 0.0f);
-    const bool penalties = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool penalties = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f || cfg.dry != nullptr;
     const bool raw_greedy =
         greedy && !penalties && cfg.mask.words == nullptr && cfg.forbidden_token < 0;
 
@@ -2106,7 +2107,7 @@ __launch_bounds__(64) __global__ void speculative_accept_compact_sparse_tree_ker
                 if (id >= 0 && id < token_domain) {
                     const float val = sampling_adjusted_logit(
                         compact_logits[col_base + tid], id, cfg,
-                        need_overlay ? overlay : nullptr, need_overlay ? overlay_len : 0);
+                        need_overlay ? overlay : nullptr, need_overlay ? overlay_len : 0, col);
                     key = sampling_sort_key(val, id);
                 }
             }
@@ -2120,7 +2121,7 @@ __launch_bounds__(64) __global__ void speculative_accept_compact_sparse_tree_ker
             sampling_compact_build_support(compact_ids + col_base, compact_logits + col_base, n,
                                            token_domain, cfg, sort_keys, cand_val, cand_idx, prob,
                                            &n_support, need_overlay ? overlay : nullptr,
-                                           need_overlay ? overlay_len : 0);
+                                           need_overlay ? overlay_len : 0, col);
             if (tid == 0) {
                 dist_support[col] = n_support;
                 for (int j = 0; j < n_support; ++j) {

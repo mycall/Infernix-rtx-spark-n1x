@@ -1,7 +1,5 @@
 #include "models/qwen4_exp/execution/forward.h"
 
-#include "core/temporary_switches.h"
-
 #include "infernix/ops/attn_input_proj.h"
 #include "infernix/ops/causal_conv1d_silu.h"
 #include "infernix/ops/embedding.h"
@@ -164,38 +162,50 @@ bool linear_projects_head_rows(const LinearParameters& rows) {
             ops::linear_column_invariant_route(rows.weight.qtype, rows.weight.n, rows.weight.k));
 }
 
-// The screened-lm-head fast path's logits for the columns of x (at most 16): every row from the head's
+// The screened-lm-head fast path's logits for the columns of x (at most 64): every row from the head's
 // 2-bit screen, and each column's near-best public rows with text_head_logits' bits (a BF16 or Q8 head).
-void screened_text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& logits, WorkspaceArena& work,
-                               cudaStream_t s) {
+void screened_text_head_logits(const Parameters& parameters, const Tensor& x, const ops::ScreenedHeadPolicy& policy,
+                               Tensor& logits, WorkspaceArena& work, cudaStream_t s) {
     if (!parameters.output_head_screen || (parameters.output_head_q8 && parameters.output_head_q8->is_ggml())) {
         throw std::logic_error("Qwen4Exp forward: a screened head round needs the head's screen and a BF16 or Q8 head");
     }
     const std::int32_t valid = dim(parameters.model.resources().public_token_count);
     if (parameters.output_head_q8) {
         ops::screened_head_logits(x, Tensor{}, parameters.output_head_q8->weight, *parameters.output_head_screen, valid,
-                                  kScreenedHeadPolicy, logits, work, s);
+                                  policy, logits, work, s);
     } else {
         ops::screened_head_logits(x, parameters.output_head, Weight{}, *parameters.output_head_screen, valid,
-                                  kScreenedHeadPolicy, logits, work, s);
+                                  policy, logits, work, s);
     }
 }
 
 void screened_text_head_compact(const Parameters& parameters, const Tensor& x,
-                                const ForwardBatch::ScreenedCompactOut& out, WorkspaceArena& work, cudaStream_t s) {
-    if (!parameters.output_head_screen || (parameters.output_head_q8 && parameters.output_head_q8->is_ggml())) {
+                                const ops::ScreenedHeadPolicy& policy, const ForwardBatch::ScreenedCompactOut& out,
+                                WorkspaceArena& work, cudaStream_t s) {
+    if ((!parameters.output_head_screen && !parameters.output_head_tiered) ||
+        (parameters.output_head_q8 && parameters.output_head_q8->is_ggml())) {
         throw std::logic_error("Qwen4Exp forward: a screened head round needs the head's screen and a BF16 or Q8 head");
     }
     const std::int32_t valid = dim(parameters.model.resources().public_token_count);
     Tensor ids               = out.ids;
     Tensor logits            = out.logits;
     Tensor counts            = out.counts;
+    if (parameters.output_head_tiered && parameters.output_head_tiered->valid()) {
+        if (parameters.output_head_q8) {
+            ops::tiered_lm_head_compact(x, Tensor{}, parameters.output_head_q8->weight, *parameters.output_head_tiered,
+                                        policy, ids, logits, counts, work, s);
+        } else {
+            ops::tiered_lm_head_compact(x, parameters.output_head, Weight{}, *parameters.output_head_tiered, policy,
+                                        ids, logits, counts, work, s);
+        }
+        return;
+    }
     if (parameters.output_head_q8) {
         ops::screened_head_compact(x, Tensor{}, parameters.output_head_q8->weight, *parameters.output_head_screen,
-                                   valid, kScreenedHeadPolicy, ids, logits, counts, work, s);
+                                   valid, policy, ids, logits, counts, work, s);
     } else {
         ops::screened_head_compact(x, parameters.output_head, Weight{}, *parameters.output_head_screen, valid,
-                                   kScreenedHeadPolicy, ids, logits, counts, work, s);
+                                   policy, ids, logits, counts, work, s);
     }
 }
 
@@ -207,8 +217,12 @@ void shared_swiglu(const Tensor& x, const LinearParameters& gate_up, Tensor& out
     // and verification widths, the tuned GEMM then SwiGLU beyond; NVFP4 on Qwen4-35B's [1024, 2048] at <= 32 tokens.
     if ((x.ne[0] == 2560 && out.ne[0] == 640 &&
          (gate_up.weight.qtype == QType::Q8_G32_FP16 || gate_up.weight.qtype == QType::Q4_G64_FP16 ||
-          (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16))) ||
-        (x.ne[0] == 2048 && out.ne[0] == 512 && gate_up.weight.qtype == QType::NVFP4 && x.ne[1] <= 32)) {
+          is_mxfp6(gate_up.weight.qtype) || (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16))) ||
+        (x.ne[0] == 2048 && out.ne[0] == 512 &&
+         ((gate_up.weight.qtype == QType::Q8_G32_FP16 &&
+           ops::has_route(routes, ops::LinearRoutes::Q8SlicedK)) ||
+          is_mxfp6(gate_up.weight.qtype) ||
+          (gate_up.weight.qtype == QType::NVFP4 && x.ne[1] <= 32)))) {
         ops::linear_swiglu(x, gate_up.weight, out, gate_up.policy, work, s, routes);
         return;
     }
@@ -250,12 +264,13 @@ ops::QsaGeometry qsa_geometry(const TextConfig& c) {
 
 Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceArena& work,
                  ForwardState state, ForwardKV kv, ForwardExperts experts, std::int32_t max_context,
-                 ForwardFastPaths fast_paths)
+                 ForwardFastPaths fast_paths, ScreenedHeadStats screened_stats)
     : parameters_(parameters), config_(parameters.model.config().text), device_(device), work_(work),
       state_(std::move(state)), kv_(std::move(kv)), experts_(std::move(experts)), max_context_(max_context),
       fast_(fast_paths),
       rope_(ops::prepare_rope(dim(config_.rope.rotary_dim), config_.rope.theta,
-                              {config_.rope.yarn_factor, config_.max_position_embeddings})) {
+                              {config_.rope.yarn_factor, config_.max_position_embeddings})),
+      screened_stats_(screened_stats) {
     if (state_.gdn == nullptr || state_.gdn->layer_count() != config_.gdn_layers ||
         state_.qsa_tails.size() != config_.attention_layers || kv_.layers.size() != config_.attention_layers ||
         experts_.frames.size() != config_.num_hidden_layers) {
@@ -284,6 +299,51 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
         }
     }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
+    if (fast_.hc_i8_residual && !config_.lossless &&
+        (config_.hidden_size == 2048 || config_.hidden_size == 2560)) {
+        const std::int32_t H = dim(config_.hidden_size);
+        const std::int32_t S = dim(config_.hc.streams);
+        const std::int32_t rank = dim(config_.hc.rank);
+        auto prepack_hc = [&](const HyperConnectionParameters& hc) {
+            const auto bytes =
+                ops::hyper_connection_prepack_fp8_bytes(hc.down.weight, hc.up.weight, H, S, rank);
+            if (bytes.down == 0 || bytes.up == 0) { return; }
+            DeviceBuffer buf(bytes.down + bytes.up);
+            auto* down_ptr = static_cast<std::uint8_t*>(buf.p);
+            auto* up_ptr   = down_ptr + bytes.down;
+            ops::hyper_connection_prepack_fp8(hc.down.weight, hc.up.weight, H, S, rank, down_ptr,
+                                              up_ptr, device_.stream);
+            hc_fp8_map_[&hc.down.weight] = down_ptr;
+            hc_fp8_map_[&hc.up.weight]   = up_ptr;
+            hc_fp8_buffers_.push_back(std::move(buf));
+        };
+        for (const auto& block : parameters_.layers) {
+            prepack_hc(block.attn_hc);
+            prepack_hc(block.mlp_hc);
+        }
+        prepack_hc(parameters_.final_mixer);
+        device_.synchronize();
+    }
+}
+
+ops::ScreenedHeadPolicy Forward::screened_policy(bool proposal, const Tensor& x, cudaStream_t s) {
+    ops::ScreenedHeadPolicy policy = kScreenedHeadPolicy;
+    if (screened_stats_.counters == nullptr) { return policy; }
+    policy.counters = screened_stats_.counters + (proposal ? 0 : 1);
+    if (screened_stats_.audit_logits != nullptr && x.ne[1] <= ops::kScreenedHeadMaxColumns) {
+        if (proposal && parameters_.draft_head.rows.has_value()) {
+            const std::int32_t rows = parameters_.draft_head.rows->weight.n;
+            Tensor exact(screened_stats_.audit_logits, DType::FP32, {rows, x.ne[1]});
+            ops::projection_fp32(x, parameters_.draft_head.rows->weight, exact, s);
+            policy.audit_exact_logits = static_cast<const float*>(exact.data);
+        } else if (!proposal) {
+            const std::int32_t rows = dim(config_.vocab_size);
+            Tensor exact(screened_stats_.audit_logits, DType::FP32, {rows, x.ne[1]});
+            text_head_logits(parameters_, x, exact, work_, s);
+            policy.audit_exact_logits = static_cast<const float*>(exact.data);
+        }
+    }
+    return policy;
 }
 
 Forward::~Forward() {
@@ -356,8 +416,11 @@ void Forward::begin_call(const ForwardBatch& batch, const Tensor* logits) {
             throw std::invalid_argument("Qwen4Exp forward: layer waits do not match the layers");
         }
     }
-    // Prefill chunks and forced tokens run eagerly; decode and verification rounds may be captured.
-    eager_chunk_ = batch.verify == nullptr && batch.width > 1;
+    // Prefill chunks and forced tokens run eagerly; decode and verification rounds may be captured. A
+    // streamed call is a prefill chunk at any width: a layer walk's one-token chunk run as a decode call
+    // took its experts beside the span's stream ring and read 2.6-12 nats off its cold prefill
+    // (candidates SA-12; the walk keeps a one-token last call on its own for coalescing).
+    eager_chunk_ = batch.verify == nullptr && (batch.width > 1 || batch.stream);
     work_.reset();
 }
 
@@ -386,27 +449,79 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
                !ops::hyper_connection_mix_is_fused(next_block.attn_hc.down.weight, next_block.attn_hc.up.weight, H,
                                                    S, rank, T);
     };
-    if (!config_.lossless && config_.num_hidden_layers > 1 && tap == nullptr &&
-        (batch.draft_features.data == nullptr || draft_taps_from_attn_mix_)) {
+    auto can_pre_inv_rms_layer = [&](std::uint32_t next_layer) {
+        const auto& next_block = parameters_.layers[next_layer];
+        return !next_block.ple && !next_block.attn_hc.inject &&
+               !ops::hyper_connection_mix_is_fused(next_block.attn_hc.down.weight, next_block.attn_hc.up.weight, H,
+                                                   S, rank, T) &&
+               ops::hyper_connection_mix_inv_rms_supported(next_block.attn_hc.down.weight,
+                                                           next_block.attn_hc.up.weight, next_block.attn_hc.norm, H,
+                                                           S, rank, T);
+    };
+    auto is_post_moe_draft_tap = [&](std::uint32_t layer) {
+        return !draft_taps_from_attn_mix_ && batch.draft_features.data != nullptr &&
+               std::find(draft_taps_.begin(), draft_taps_.end(), layer) != draft_taps_.end();
+    };
+    bool pre_norm_is_inv_rms = false;
+    if (!config_.lossless && config_.num_hidden_layers > 1 && tap == nullptr) {
         for (std::uint32_t l = 1; l < config_.num_hidden_layers; ++l) {
+            if (can_pre_inv_rms_layer(l)) {
+                pre_norm_buf        = work_.alloc(DType::FP32, {S, T});
+                pre_norm_is_inv_rms = true;
+                break;
+            }
             if (can_pre_norm_layer(l)) {
                 pre_norm_buf = work_.alloc(DType::BF16, {W, T});
                 break;
             }
         }
     }
-    if (!do_embed && pre_norm_buf.data != nullptr && first_layer > 0 && can_pre_norm_layer(first_layer)) {
+    if (!do_embed && pre_norm_buf.data != nullptr && first_layer > 0 && !is_post_moe_draft_tap(first_layer - 1) &&
+        (pre_norm_is_inv_rms ? can_pre_inv_rms_layer(first_layer) : can_pre_norm_layer(first_layer))) {
         pre_norm = &pre_norm_buf;
     }
+    const bool use_fp8_res = fast_.hc_i8_residual && T >= 1024 && !config_.lossless && tap == nullptr &&
+                             pre_norm_is_inv_rms && (H == 2048 || H == 2560);
+    Tensor h_fp8, h_scale;
+    if (use_fp8_res) {
+        h_fp8   = work_.alloc(DType::U8, {W, T});
+        h_scale = work_.alloc(DType::FP32, {S, T});
+    }
+    auto can_fp8_layer = [&](std::uint32_t l) {
+        if (!use_fp8_res || is_post_moe_draft_tap(l)) { return false; }
+        const auto& b = parameters_.layers[l];
+        return !b.ple && !b.attn_hc.inject && !b.mlp_hc.inject && can_pre_inv_rms_layer(l);
+    };
+    bool residual_is_fp8 = false;
     for (std::uint32_t l = first_layer; l < end_layer; ++l) {
+        const bool fp8_this = can_fp8_layer(l);
+        if (fp8_this && !residual_is_fp8) {
+            ops::hyper_connection_quantize_fp8(residual, h_fp8, h_scale, pre_norm_buf, S, config_.rms_norm_eps,
+                                               device_.stream);
+            pre_norm        = &pre_norm_buf;
+            residual_is_fp8 = true;
+        } else if (!fp8_this && residual_is_fp8) {
+            ops::hyper_connection_dequantize_fp8(h_fp8, h_scale, residual, S, device_.stream);
+            pre_norm        = nullptr;
+            residual_is_fp8 = false;
+        }
         const Tensor* next_norm_weight = nullptr;
         Tensor* next_norm_out          = nullptr;
-        if (pre_norm_buf.data != nullptr && l + 1 < config_.num_hidden_layers && can_pre_norm_layer(l + 1)) {
+        if (pre_norm_buf.data != nullptr && l + 1 < config_.num_hidden_layers && !is_post_moe_draft_tap(l) &&
+            (pre_norm_is_inv_rms ? can_pre_inv_rms_layer(l + 1) : can_pre_norm_layer(l + 1))) {
             next_norm_weight = &parameters_.layers[l + 1].attn_hc.norm;
             next_norm_out    = &pre_norm_buf;
         }
-        layer(l, batch, residual, tap, pre_norm, next_norm_weight, next_norm_out);
+        layer(l, batch, residual_is_fp8 ? h_fp8 : residual, tap, pre_norm, next_norm_weight, next_norm_out,
+              residual_is_fp8 ? &h_scale : nullptr);
         pre_norm = next_norm_out;
+    }
+    // Invariant: `residual` is freshly allocated per run_range() call and only read by finish()
+    // when logit_columns > 0, residual_out is requested, or mtp_chunk is active. Any future consumer
+    // of `residual` after the layer loop must be added to this dequantize condition.
+    if (residual_is_fp8 &&
+        (batch.logit_columns.ne[0] > 0 || batch.residual_out.data != nullptr || batch.mtp_chunk != nullptr)) {
+        ops::hyper_connection_dequantize_fp8(h_fp8, h_scale, residual, S, device_.stream);
     }
     if (do_finish) { finish(batch, residual, &logits); }
 }
@@ -424,7 +539,8 @@ void Forward::embed(const ForwardBatch& batch, Tensor& residual) {
 }
 
 void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap,
-                    const Tensor* pre_norm, const Tensor* next_norm_weight, Tensor* next_norm_out) {
+                    const Tensor* pre_norm, const Tensor* next_norm_weight, Tensor* next_norm_out,
+                    Tensor* residual_fp8_scale) {
     const cudaStream_t s = device_.stream;
     const std::int32_t T = batch.ids.ne[0];
     const auto& block    = parameters_.layers[layer];
@@ -439,9 +555,9 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
         }
         return;
     }
-    // A tapped DFlash2 layer's stream mean rides the fused combine's kernel (the try sets it when
-    // it applies): the call's last draft_features columns go straight into that tap's rows of the
-    // features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
+    // A tapped non-causal DFlash2 layer's stream mean rides the fused combine's kernel (the try
+    // sets it when it applies): the call's last draft_features columns go straight into that tap's
+    // rows of the features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
     Tensor draft_mean;
     const Tensor* draft_mean_ptr  = nullptr;
     std::int32_t draft_mean_first = 0;
@@ -472,7 +588,14 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
             capture_draft_attn_mix(layer, xa, batch.draft_features);
         }
         Tensor y        = mixer(layer, batch, xa);
-        Tensor xm       = inject_mix(block.mlp_hc, y, inject_a, residual, &inject);
+        if (layer + 1 == config_.num_hidden_layers && batch.logit_columns.ne[0] == 0 &&
+            batch.residual_out.data == nullptr && batch.mtp_chunk == nullptr && !batch.stream &&
+            tap == nullptr && scan_ == nullptr &&
+            (batch.draft_features.data == nullptr || draft_taps_from_attn_mix_ ||
+             std::find(draft_taps_.begin(), draft_taps_.end(), layer) == draft_taps_.end())) {
+            return;
+        }
+        Tensor xm       = inject_mix(block.mlp_hc, y, inject_a, residual, &inject, nullptr, residual_fp8_scale);
         // The combine injects its output directly unless a tap records it.
         const bool fused_inject = tap == nullptr || tap->moe_outputs == nullptr;
         if (fused_inject && !draft_taps_from_attn_mix_ && batch.draft_features.data != nullptr &&
@@ -492,7 +615,7 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
                         tap != nullptr && tap->routes != nullptr ? &tap->routes->at(layer) : nullptr, &batch, -1,
                         fused_inject ? &inject : nullptr, fused_inject ? &residual : nullptr, draft_mean_ptr,
                         draft_mean_first, fused_inject ? next_norm_weight : nullptr,
-                        fused_inject ? next_norm_out : nullptr);
+                        fused_inject ? next_norm_out : nullptr, fused_inject ? residual_fp8_scale : nullptr);
         if (!fused_inject) { ops::hyper_connection_inject(ym, inject, residual, s); }
         if (tap != nullptr) {
             const std::pair<std::vector<Tensor>*, const Tensor*> copies[] = {
@@ -523,15 +646,16 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
 }
 
 void Forward::capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, const Tensor& features) {
-    if (!draft_taps_from_attn_mix_ || layer == 0 || features.data == nullptr) { return; }
-    const auto& taps = draft_taps_;
-    const auto it    = std::find(taps.begin(), taps.end(), layer - 1U);
+    if (!draft_taps_from_attn_mix_ || features.data == nullptr || layer == 0) { return; }
+    const std::uint32_t tap_key = layer - 1U;
+    const auto& taps            = draft_taps_;
+    const auto it               = std::find(taps.begin(), taps.end(), tap_key);
     if (it == taps.end()) { return; }
     const std::int32_t H = dim(config_.hidden_size), T = xa.ne[1], n = features.ne[1];
     if (n <= 0) { return; }
     if (n > T || xa.dtype != DType::BF16 || features.dtype != DType::BF16 || xa.ne[0] != H ||
         features.ne[0] != H * static_cast<std::int32_t>(taps.size())) {
-        throw std::invalid_argument("Qwen4Exp forward: DFlash2 attn mix features do not match xa");
+        throw std::invalid_argument("Qwen4Exp forward: drafter attn mix features do not match xa");
     }
     const std::int32_t tap_idx = static_cast<std::int32_t>(it - taps.begin());
     const auto* src = static_cast<const std::byte*>(xa.data) + static_cast<std::size_t>(T - n) * xa.nb[1];
@@ -701,7 +825,7 @@ void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits
         CUDA_CHECK(cudaMemcpyAsync(chunk.saved.data, static_cast<const std::byte*>(residual.data) + column * (T - 1),
                                    column, cudaMemcpyDeviceToDevice, s));
     }
-    if (logits == nullptr) { return; }
+    if (logits == nullptr || batch.logit_columns.ne[0] == 0) { return; }
     auto scope    = work_.scope();
     if (config_.lossless) {
         Tensor last = work_.alloc(DType::BF16, {W, batch.logit_columns.ne[0]});
@@ -720,9 +844,11 @@ void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits
         ops::gather_columns(final_x, batch.logit_columns, last, s);
     }
     if (batch.screened_compact != nullptr) {
-        screened_text_head_compact(parameters_, last, *batch.screened_compact, work_, s);
+        const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/false, last, s);
+        screened_text_head_compact(parameters_, last, policy, *batch.screened_compact, work_, s);
     } else if (batch.screened_head) {
-        screened_text_head_logits(parameters_, last, *logits, work_, s);
+        const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/false, last, s);
+        screened_text_head_logits(parameters_, last, policy, *logits, work_, s);
     } else {
         text_head_logits(parameters_, last, *logits, work_, s);
     }
@@ -759,18 +885,34 @@ Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, 
                                         work_, s);
         return x;
     }
+    auto resolve_fp8_weight = [&](const Weight& w) -> Weight {
+        Weight copy = w;
+        if (residual.dtype == DType::U8) {
+            if (const auto it = hc_fp8_map_.find(&w); it != hc_fp8_map_.end()) {
+                copy.prepacked_fp8 = it->second;
+            }
+        }
+        return copy;
+    };
     if (pre_norm != nullptr && !ops::hyper_connection_mix_is_fused(p.down.weight, p.up.weight, H, S, rank, T)) {
-        ops::hyper_connection_mix_normalized(*pre_norm, p.down.weight, p.up.weight, p.down.policy, S, rank, x,
-                                             inject_out, work_, s);
+        const Weight down_w = resolve_fp8_weight(p.down.weight);
+        const Weight up_w   = resolve_fp8_weight(p.up.weight);
+        if (pre_norm->dtype == DType::FP32) {
+            ops::hyper_connection_mix_with_inv_rms(residual, p.norm, *pre_norm, down_w, up_w, S, rank, x,
+                                                   inject_out, work_, s);
+        } else {
+            ops::hyper_connection_mix_normalized(*pre_norm, down_w, up_w, p.down.policy, S, rank, x,
+                                                 inject_out, work_, s, dense_routes());
+        }
         return x;
     }
     ops::hyper_connection_mix(residual, p.norm, p.down.weight, p.up.weight, p.down.policy, S, rank, config_.rms_norm_eps,
-                              x, inject_out, work_, s);
+                              x, inject_out, work_, s, dense_routes());
     return x;
 }
 
 Tensor Forward::inject_mix(const HyperConnectionParameters& p, const Tensor& y, const Tensor& pending, Tensor& residual,
-                           Tensor* inject, Tensor* into) {
+                           Tensor* inject, Tensor* into, Tensor* residual_fp8_scale) {
     const cudaStream_t s = device_.stream;
     const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size);
     const std::int32_t S = dim(config_.hc.streams), rank = dim(config_.hc.rank);
@@ -783,8 +925,19 @@ Tensor Forward::inject_mix(const HyperConnectionParameters& p, const Tensor& y, 
                                         *inject, work_, s);
         return x;
     }
-    ops::hyper_connection_inject_mix(y, pending, residual, p.norm, p.down.weight, p.up.weight, p.down.policy, S, rank,
-                                     config_.rms_norm_eps, x, p.combine ? inject : nullptr, work_, s);
+    Weight down_w = p.down.weight;
+    Weight up_w   = p.up.weight;
+    if (residual.dtype == DType::U8) {
+        if (const auto it = hc_fp8_map_.find(&p.down.weight); it != hc_fp8_map_.end()) {
+            down_w.prepacked_fp8 = it->second;
+        }
+        if (const auto it = hc_fp8_map_.find(&p.up.weight); it != hc_fp8_map_.end()) {
+            up_w.prepacked_fp8 = it->second;
+        }
+    }
+    ops::hyper_connection_inject_mix(y, pending, residual, p.norm, down_w, up_w, p.down.policy, S, rank,
+                                     config_.rms_norm_eps, x, p.combine ? inject : nullptr, work_, s, dense_routes(),
+                                     residual_fp8_scale);
     return x;
 }
 
@@ -818,6 +971,12 @@ Tensor Forward::ple_embedding(const PleParameters& p, const ForwardBatch& batch)
         }
         return e;
     }
+    // BF16 rows are the embedding itself: rows [W, heads] of a column are e[h * W + j] (ple_embed's
+    // order). Checked before the gated upload is enqueued, so a refused call leaves nothing on the
+    // stream (upstream 7aa1b85a).
+    if (format == NgramRowFormat::Bf16 && batch.ngram_rows.ne[0] != 2 * dim(config_.ple.head_width())) {
+        throw std::invalid_argument("Qwen4Exp forward: BF16 n-gram rows must be 2 x head width bytes");
+    }
     if (const NgramRowGate* gate = batch.ngram_gate) {
         // The upload never triggers dependents early, so even where ple_embed is a programmatic
         // dependent it still starts only once the copy has completed.
@@ -828,9 +987,6 @@ Tensor Forward::ple_embedding(const PleParameters& p, const ForwardBatch& batch)
     if (format == NgramRowFormat::Bf16) {
         // BF16 rows are the embedding itself: rows [W, heads] of a column are e[h * W + j] (ple_embed's
         // order), so the rows are read in place.
-        if (batch.ngram_rows.ne[0] != 2 * dim(config_.ple.head_width())) {
-            throw std::invalid_argument("Qwen4Exp forward: BF16 n-gram rows must be 2 x head width bytes");
-        }
         e = Tensor(batch.ngram_rows.data, DType::BF16, {dim(config_.ple.embed_dim), T});
     } else {
         e = work_.alloc(DType::BF16, {dim(config_.ple.embed_dim), T});
@@ -907,8 +1063,11 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     const bool fused_conv =
         fast_.gdn_conv_fused && decode &&
         ((H == 2560 && C + VW == 16384 &&
-          (p.projection.weight.qtype == QType::Q8_G32_FP16 || p.projection.weight.qtype == QType::NVFP4)) ||
-         (H == 2048 && C + VW == 12288 && p.projection.weight.qtype == QType::NVFP4));
+          (p.projection.weight.qtype == QType::Q8_G32_FP16 || p.projection.weight.qtype == QType::NVFP4 ||
+           is_mxfp6(p.projection.weight.qtype))) ||
+         (H == 2048 && C + VW == 12288 &&
+          (p.projection.weight.qtype == QType::Q8_G32_FP16 || p.projection.weight.qtype == QType::NVFP4 ||
+           is_mxfp6(p.projection.weight.qtype))));
     Tensor qkv;
     if (!fused_conv) { qkv = batch.verify != nullptr ? records.conv.view({C, T}) : work_.alloc(DType::BF16, {C, T}); }
     Tensor z  = work_.alloc(DType::BF16, {VW, T});
@@ -946,8 +1105,12 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
         } else if ((H == 2560 && C + VW == 16384 &&
                     (p.projection.weight.qtype == QType::Q8_G32_FP16 ||
                      p.projection.weight.qtype == QType::FP8_E4M3FN_G32_E8M0 ||
+                     is_mxfp6(p.projection.weight.qtype) ||
                      p.projection.weight.qtype == QType::NVFP4)) ||
-                   (H == 2048 && C + VW == 12288 && p.projection.weight.qtype == QType::NVFP4)) {
+                   (H == 2048 && C + VW == 12288 &&
+                    (p.projection.weight.qtype == QType::Q8_G32_FP16 ||
+                     is_mxfp6(p.projection.weight.qtype) ||
+                     p.projection.weight.qtype == QType::NVFP4))) {
             // Q8 (Dense8), MXFP8 (FP4-Local) and NVFP4 (W4Dense): the projection writes q/k/v and z
             // to their destinations itself.
             ops::gdn_input_proj(x, p.projection.weight, qkv, z, p.projection.policy, work_, s, dense_routes());
@@ -963,7 +1126,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     // recurrence (gated_delta_net_replay_record_conv, the same bits as the composed kernels below; design §19.3.38).
     const bool has_tree    = batch.verify != nullptr && batch.verify->tree_rows.data != nullptr;
     const bool replay_conv = batch.verify != nullptr && !has_tree && batch.width <= ops::kGdnReplayConvMaxWidth &&
-                             NK == 16 && NV == 48 && DK == 128 && DV == 128;
+                             NK == 16 && (NV == 32 || NV == 48) && DK == 128 && DV == 128;
     // Verification and prefill chunks evaluate the gates once for their recurrence; decode evaluates
     // them inside the recurrent update, except a GGUF import's (its third input holds A itself), whose
     // decode takes them from gdn_gating_direct too.
@@ -983,6 +1146,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
         k = work_.alloc(DType::BF16, {KW, T});
         v = work_.alloc(DType::BF16, {VW, T});
     }
+    const ops::RmsGate gate_kind = g.output_gate == GateActivation::Sigmoid ? ops::RmsGate::Sigmoid : ops::RmsGate::Silu;
     Tensor o = work_.alloc(DType::BF16, {DV, NV, T});
     const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(DK)));
     if (replay_conv) {
@@ -1051,8 +1215,14 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     }
     const Tensor rows  = o.view({DV, NV * T});
     const Tensor gates = z.view({DV, NV * T});
-    const ops::RmsGate gate_kind = g.output_gate == GateActivation::Sigmoid ? ops::RmsGate::Sigmoid : ops::RmsGate::Silu;
     Tensor y = work_.alloc(DType::BF16, {H, T});
+    if (batch.verify == nullptr && !config_.lossless && scan_ == nullptr &&
+        !producer_encodes(p.output, VW, T, dense_routes(), false) &&
+        ops::linear_gated_rmsnorm_supported(p.output.weight, p.norm, DV, p.output.policy, dense_routes(), T)) {
+        ops::linear_gated_rmsnorm(o.view({VW, T}), z.view({VW, T}), p.norm, DV, gate_kind, config_.rms_norm_eps,
+                                  p.output.weight, y, p.output.policy, work_, s, dense_routes());
+        return y;
+    }
     if (producer_encodes(p.output, VW, T, dense_routes(), scan_ != nullptr && eager_chunk_)) {
         // The gated norm writes the output projection's input encoded (no encoding launch).
         ops::GgmlEncodedColumns encoded = alloc_encoded(work_, VW, T);
@@ -1076,7 +1246,9 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
     const std::int32_t QW = dim(a.query_width()), KW = dim(a.key_width()), D = dim(a.head_dim);
     const std::int32_t IH = dim(config_.qsa.index_heads), ID = dim(config_.qsa.index_head_dim);
     const std::int32_t index_rows = IH * ID + ID;
-    scan_input(x, scan_layer_, ActivationScan::Site::QsaInput);
+    // The MTP block's K/V-only chunk (in a prefill chunk, after the last layer) is no layer's attention
+    // input: scan_layer_ still names the last layer.
+    if (!call.kv_only) { scan_input(x, scan_layer_, ActivationScan::Site::QsaInput); }
     const bool ggml = p.projection.is_ggml() && p.projection.input_perm == nullptr &&
                       (!p.index_projection || (p.index_projection->is_ggml() && p.index_projection->input_perm == nullptr));
     Tensor q, gate, k, v, iq, ik;
@@ -1153,7 +1325,8 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
             Tensor* parts[] = {&qf, &gate, &kf, &vf, &iqf, &ik};
             project_ggml_split(x, segments, bounds, parts, work_, s, dense_routes());
         } else if (!p.index_projection && p.projection.weight.qtype == QType::NVFP4 &&
-                   p.projection.input_perm == nullptr && QW == 6144 && KW == 512 &&
+                   p.projection.input_perm == nullptr &&
+                   (QW == 6144 || (QW == 4096 && x.ne[0] == 2048)) && KW == 512 &&
                    IH * ID == 512 && ID == 128) {
             Tensor qf = q.view({QW, T}), kf = k.view({KW, T}), vf = v.view({KW, T}),
                    iqf = iq.view({IH * ID, T});
@@ -1262,7 +1435,7 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
     ops::qsa_attention(qn, iq, layer, qsa_batch, geometry,
                        static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))), max_context_, span.data,
                        span.bytes, out, s, vq ? &append : nullptr, encode_gate ? nullptr : &gate, qsa_fast,
-                       call.tree_rows);
+                       call.tree_rows, fast_.qsa_blk8_pool || fast_.qsa_hier64_16, fast_.qsa_hier64_16);
     Tensor gated = out.view({QW, T});
     Tensor y     = work_.alloc(DType::BF16, {H, T});
     if (encode_gate) {
@@ -1281,7 +1454,7 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
 Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer, Tensor* route_tap,
                     const ForwardBatch* batch, std::int32_t route_columns, const Tensor* inject, Tensor* residual,
                     const Tensor* stream_mean, std::int32_t stream_mean_first_column,
-                    const Tensor* next_norm_weight, Tensor* next_norm_out) {
+                    const Tensor* next_norm_weight, Tensor* next_norm_out, Tensor* residual_fp8_scale) {
     const cudaStream_t s = device_.stream;
     const auto& m        = config_.moe;
     const std::int32_t T = x.ne[1], H = dim(config_.hidden_size), E = dim(m.experts), K = dim(m.top_k);
@@ -1367,11 +1540,13 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         };
         // A linear's weights, at most `cap` bytes of them.
         const auto add_linear = [&](const LinearParameters& linear, std::int32_t k, std::size_t cap) {
-            if (linear.weight.qtype == QType::FP8_E4M3FN_G32_E8M0) {
-                // MXFP8: every stage of its route reads codes and group scales together, and the scale
-                // plane follows the codes, so it warms first (1/32 of the code bytes).
+            if (linear.weight.qtype == QType::FP8_E4M3FN_G32_E8M0 || is_mxfp6(linear.weight.qtype)) {
+                // MXFP8 / MXFP6: every stage of its route reads codes and group scales together, and the scale
+                // plane follows the codes, so it warms first.
                 const std::size_t scale_bytes = static_cast<std::size_t>(linear.weight.n) * (linear.weight.k / 32);
-                const std::size_t code_bytes  = static_cast<std::size_t>(linear.weight.n) * linear.weight.k;
+                const std::size_t code_bytes =
+                    static_cast<std::size_t>(linear.weight.n) *
+                    (is_mxfp6(linear.weight.qtype) ? (linear.weight.k / 4) * 3 : linear.weight.k);
                 add(linear.weight.scales, std::min(scale_bytes, cap));
                 add(linear.weight.qdata, std::min(code_bytes, cap - std::min(scale_bytes, cap)));
                 return;
@@ -1474,6 +1649,11 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         ops::moe_experts_prepare(x, source, max_jobs, expert_ws.data, outputs, experts_.shared_stream);
         CUDA_CHECK(cudaEventRecord(experts_.shared_events[3], experts_.shared_stream));
     }
+    const bool early_shared = side && !early && source.staging_slots == 0 && !streamed_chunk;
+    if (early_shared) {
+        CUDA_CHECK(cudaEventRecord(experts_.shared_events[0], s));
+        CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[0], 0));
+    }
     const Tensor* rows[] = {&p.router, &p.shared_score};
     if (fast_.router_mma && T >= kRouterMmaMinColumns) {
         ops::projection_fp32_router_mma(x, rows, logits, s);
@@ -1557,11 +1737,6 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             source.fetch          = {}; // nothing is SSD-only: an unserved record would fail the call
         }
     }
-    const bool early_shared = side && !early && source.staging_slots == 0 && streaming == nullptr;
-    if (early_shared) {
-        CUDA_CHECK(cudaEventRecord(experts_.shared_events[0], s));
-        CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[0], 0));
-    }
     const bool planned = route_plans && ops::moe_route_dispatch_plan(logits, K, routing, dispatch, route_log, x, source,
                                                                      max_jobs, expert_ws.data, outputs, s);
     if (log_tail != nullptr) {
@@ -1576,6 +1751,24 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[0], 0));
         }
         shared_s = experts_.shared_stream;
+    }
+    const bool a4r_fused_ok =
+        source.activation == ops::offloaded_moe::ExpertActivation::kA16 &&
+        source.wide_a16 == ops::offloaded_moe::WideA16::kA4Residual &&
+        source.narrow_a16 == ops::offloaded_moe::NarrowA16::kA4Residual &&
+        source.shape == ops::offloaded_moe::kQwen4_35BShape;
+    const bool a4_fused_ok =
+        fast_.expert_a4_omma_narrow && source.activation == ops::offloaded_moe::ExpertActivation::kA4 &&
+        source.omma_narrow;
+    const bool fused_combine =
+        T >= 256 && inject != nullptr && routing.mask.valid == nullptr &&
+        (a4_fused_ok || a4r_fused_ok) &&
+        (source.shape == ops::offloaded_moe::kQwen4_35BShape || source.shape == ops::offloaded_moe::kFlashNextShape) &&
+        source.staging_slots == 0 && source.fetch.request == nullptr && source.cpu.max_jobs == 0 &&
+        source.ggml.gate_up_format == QType::NVFP4_MUL && K >= 2 && (H % 8 == 0);
+    if (fused_combine) {
+        source.routing_weights    = static_cast<float*>(routing.weights.data);
+        source.fused_combine_bf16 = outputs.data;
     }
     ops::moe_experts(x, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/false, planned,
                      /*x_prepared=*/early);
@@ -1597,8 +1790,10 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         CUDA_CHECK(cudaStreamWaitEvent(s, experts_.shared_events[1], 0));
     }
     if (inject != nullptr) {
-        ops::moe_combine_inject(outputs, routing, shared, *inject, *residual, s, stream_mean,
-                                stream_mean_first_column, next_norm_weight, next_norm_out, config_.rms_norm_eps);
+        const Tensor combine_in = fused_combine ? Tensor(outputs.data, DType::BF16, {H, T}) : outputs;
+        ops::moe_combine_inject(combine_in, routing, shared, *inject, *residual, s, stream_mean,
+                                stream_mean_first_column, next_norm_weight, next_norm_out, config_.rms_norm_eps,
+                                residual_fp8_scale);
         return Tensor{};
     }
     Tensor y = work_.alloc(DType::BF16, {H, T});
@@ -1654,6 +1849,7 @@ void Forward::run_mtp(const MtpCall& call) {
         throw std::logic_error("Qwen4Exp forward: the MTP drafter is not loaded");
     }
     if (call.batch <= 0 || call.width <= 0 || call.ids.numel() != call.batch * call.width ||
+        call.residuals.ne[0] != dim(config_.residual_width()) ||
         call.residuals.ne[1] != call.batch * call.width || (!call.kv_only && call.width != 1) ||
         call.rope_positions.ne[0] != call.batch * call.width || call.rope_positions.ne[1] != 3 ||
         call.block_start_rope.ne[0] != call.batch || call.block_start_rope.ne[1] != 3) {
@@ -1811,7 +2007,8 @@ void Forward::mtp_block(const MtpCall& call, const Tensor& rows) {
             Tensor sample_logprobs = call.sample_logprobs;
             if (screened) {
                 Tensor unmapped;
-                ops::screened_head_top(final_x, head.rows->weight, *head.screen, valid, kScreenedHeadPolicy, sample_rows,
+                const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/true, final_x, s);
+                ops::screened_head_top(final_x, head.rows->weight, *head.screen, valid, policy, sample_rows,
                                        sample_logprobs, unmapped, unmapped, work_, s);
             } else {
                 ops::top_logprobs(narrow, valid, sample_rows, sample_logprobs, s);
@@ -1830,7 +2027,8 @@ void Forward::mtp_block(const MtpCall& call, const Tensor& rows) {
             Tensor top_row = work_.alloc(DType::I32, {1, T});
             Tensor logprob = call.draft_logprobs.data != nullptr ? Tensor(call.draft_logprobs.data, DType::FP32, {1, T})
                                                                  : work_.alloc(DType::FP32, {1, T});
-            ops::screened_head_top(final_x, head.rows->weight, *head.screen, valid, kScreenedHeadPolicy, top_row, logprob,
+            const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/true, final_x, s);
+            ops::screened_head_top(final_x, head.rows->weight, *head.screen, valid, policy, top_row, logprob,
                                    head.token_ids, drafts, work_, s);
         } else if (call.draft_logprobs.data != nullptr) {
             // The top row and its log-probability in one pass (same rows, same tie order as argmax).

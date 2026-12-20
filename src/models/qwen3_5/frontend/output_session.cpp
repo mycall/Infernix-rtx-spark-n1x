@@ -19,7 +19,7 @@ namespace infernix::models::qwen3_5 {
 namespace {
 namespace fi                                = frontend;
 constexpr std::string_view kUtf8Replacement = "\xef\xbf\xbd";
-constexpr std::string_view kCloseSeparator  = fi::kReasoningCloseSeparator;
+
 
 std::size_t channel_index(OutputChannel channel) noexcept {
     return channel == OutputChannel::Reasoning ? 0 : 1;
@@ -117,33 +117,37 @@ struct PrefixExecutionTracker {
             return false;
         case Phase::Reasoning:
             if (reasoning_close) {
-                phase   = line_break ? Phase::Separator : Phase::Off;
+                if (line_break != format.line_break()) { phase = Phase::Off; return false; }
                 matched = 0;
+                if (format.separator().empty()) { phase = Phase::Off; return true; }
+                phase = Phase::Separator;
             } else if (!bytes.empty()) {
                 line_break = bytes.back() == '\n';
             }
             return false;
         case Phase::Separator:
             for (const char byte : bytes) {
-                if (matched == kCloseSeparator.size() || byte != kCloseSeparator[matched]) {
+                if (matched == format.separator().size() || byte != format.separator()[matched]) {
                     phase = Phase::Off;
                     return false;
                 }
                 ++matched;
             }
-            if (matched != kCloseSeparator.size()) { return false; }
+            if (matched != format.separator().size()) { return false; }
             phase = Phase::Off;
             return true;
         }
         return false;
     }
 
+    fi::ReasoningFormat format;
     Phase phase         = Phase::Off;
     std::size_t matched = 0;
     bool line_break     = false;
 };
 
 struct DecoderState {
+    fi::ReasoningFormat format;
     std::string utf8_pending;
     std::array<std::string, 2> stop_pending;
     // Bytes fed to each channel's stream, publication order (tool-call token offsets).
@@ -187,6 +191,14 @@ struct SemanticThinkingState {
     bool loop_detected                 = false;
     std::uint32_t loop_thinking_tokens = 0;
     float loop_coverage                = 0.0F;
+    // Content guard: the answer stream's degeneration (a long run of one character, the periodic
+    // tail's measure) and the content token count its interval reads. Off by default.
+    ReasoningLoopAction content_guard = ReasoningLoopAction::Off;
+    std::string content_tail;
+    std::uint32_t content_next_check = kLoopCheckTokens;
+    std::uint32_t content_tokens     = 0;
+    bool content_detected            = false;
+    float content_coverage           = 0.0F;
 };
 
 struct StopMatch {
@@ -264,7 +276,7 @@ void feed_content(DecoderState& state, std::string_view text, const StopPolicy& 
     std::size_t begin = 0;
     // Exact framing: the separator the grammar requires after the close token is framing.
     while (state.separator_pending != 0 && begin < text.size()) {
-        if (text[begin] != kCloseSeparator[kCloseSeparator.size() - state.separator_pending]) {
+        if (text[begin] != state.format.separator()[state.format.separator().size() - state.separator_pending]) {
             state.separator_pending = 0;
             break;
         }
@@ -310,7 +322,7 @@ void feed_reasoning(DecoderState& state, std::string_view text, const StopPolicy
                     PublishedOutput& emitted, std::uint32_t committed_tokens,
                     StopMatch* best_match) {
     if (text.empty()) { return; }
-    if (!state.exact_reasoning_framing ||
+    if (!state.exact_reasoning_framing || !state.format.line_break() ||
         (!state.reasoning_line_break_held && text.back() != '\n')) {
         feed_channel(state, OutputChannel::Reasoning, text, policy, emitted, committed_tokens,
                      best_match);
@@ -349,9 +361,9 @@ void close_reasoning(DecoderState& state, const StopPolicy& policy, PublishedOut
     close_channel(state, OutputChannel::Reasoning, emitted);
     state.in_reasoning = false;
     if (state.exact_reasoning_framing) {
-        state.separator_pending = kCloseSeparator.size();
+        state.separator_pending = state.format.separator().size();
     }
-    if (!state.content_constrained) {
+    if (!state.content_constrained && !state.format.separator().empty()) {
         state.strip_content_leading = true;
     }
 }
@@ -415,7 +427,7 @@ public:
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
          std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_,
          std::unique_ptr<text::GrammarSession> grammar_, std::string_view continuation,
-         bool combined_, bool content_constrained_)
+         bool combined_, bool content_constrained_, const fi::ReasoningFormat& reasoning)
         : tokenizer(std::move(tokenizer_)), markers(markers_), policy(std::move(policy_)),
           thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
@@ -433,6 +445,8 @@ public:
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
         }
+        state.format = reasoning;
+        prefix_execution.format = reasoning;
         state.in_reasoning            = split_reasoning;
         state.exact_reasoning_framing = grammar != nullptr;
         state.content_constrained     = content_constrained_;
@@ -440,6 +454,8 @@ public:
                                                             : PrefixExecutionTracker::Phase::Off;
         semantic.budget = thinking.budget;
         semantic.loop   = thinking.loop;
+        // A grammar may require arbitrary runs inside structured data.
+        semantic.content_guard = content_constrained_ ? ReasoningLoopAction::Off : thinking.content_guard;
         // The semantic tracker counts the model's own thinking tokens for every response that starts
         // in thinking: the request log reports that count (model_thinking_tokens), so it must run
         // without a budget too (NInfer Neroued/ninfer#373; it used to stay 0 unless a budget was
@@ -604,12 +620,12 @@ OutputSession::OutputSession(
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
     std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined,
-    bool content_constrained)
+    bool content_constrained, const frontend::ReasoningFormat& reasoning)
     : impl_(std::make_unique<Impl>(std::move(tokenizer), markers, std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
                                    std::move(grammar), continuation, combined,
-                                   content_constrained)) {}
+                                   content_constrained, reasoning)) {}
 
 bool OutputSession::constrained() const noexcept { return impl_ && impl_->grammar != nullptr; }
 
@@ -737,6 +753,13 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                 impl_->preview_semantic.in_reasoning    = false;
                 impl_->preview_semantic.control_pending = false;
             }
+        } else if (impl_->preview_semantic.content_guard != ReasoningLoopAction::Off &&
+                   !impl_->preview_semantic.content_detected && !impl_->preview_state.in_tool_call &&
+                   token != impl_->markers.tool_call) {
+            // The answer stream's guard: the periodic tail reads the last 2,048 content characters,
+            // so a run of one character (a dash/equals/whitespace period) fires within it.
+            ++impl_->preview_semantic.content_tokens;
+            append_tail(decoded.bytes, impl_->preview_semantic.content_tail);
         }
 
         const bool stop_token =
@@ -802,6 +825,23 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                 semantic.control_pending = true;
                 return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
             }
+            terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+            return complete(count, FinishReason::OutputLimit);
+        }
+    }
+    // Content guard: once per kLoopCheckTokens content tokens, at the end of a round. The same
+    // periodic-tail measure: the last 2,048 content characters are one period at most 64 long
+    // repeated (a run of dashes, equals or whitespace) counts as full coverage.
+    if (semantic.content_guard != ReasoningLoopAction::Off && !semantic.in_reasoning &&
+        !semantic.content_detected && semantic.content_tokens >= semantic.content_next_check) {
+        semantic.content_next_check = (semantic.content_tokens / kLoopCheckTokens + 1) * kLoopCheckTokens;
+        // A long trailing run is the short form of the periodic tail (the 1,344-dash degeneration is
+        // below the 2,048-character periodic window).
+        const bool run        = trailing_run(semantic.content_tail) >= kContentRunChars;
+        const double coverage = (run || periodic_tail(semantic.content_tail)) ? 1.0 : 0.0;
+        if (coverage >= kLoopCoverage) {
+            semantic.content_detected = true;
+            semantic.content_coverage = static_cast<float>(coverage);
             terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
             return complete(count, FinishReason::OutputLimit);
         }
@@ -993,8 +1033,7 @@ PublishedOutput OutputSession::commit_preview() {
         }
     }
     // Content never follows a constrained call, so the calls' steps go after the text deltas (the
-    // first take also carries a call an assistant prefix began, and finish() may flush a tentative
-    // call close).
+    // first take also carries a call an assistant prefix began).
     output.tool_calls() = impl_->tool_call_output.take_call_deltas();
     return output;
 }

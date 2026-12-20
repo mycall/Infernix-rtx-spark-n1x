@@ -95,6 +95,16 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     if (drafters) {
         runtime::resolve_auto_speculative_backend(engine_options, architecture, offloaded_experts, *drafters);
     }
+    // On integrated GPUs (NVIDIA GB10, 24 MiB L2), Qwen4Exp's fused MoE down accumulator
+    // ([2048, chunk] BF16) fits inside L2 at chunk = 4,096 (~7.5k tok/s) but spills at 16,384 (~5.3k).
+    // Default to 4,096 when the caller left prefill_chunk unset; explicit values are always kept.
+    if (architecture == models::Architecture::Qwen4Exp && engine_options.prefill_chunk == 0) {
+        try {
+            if (open_vram_budget_source(engine_options.device)->query().integrated) {
+                engine_options.prefill_chunk = 4096U;
+            }
+        } catch (const std::exception&) {}
+    }
     return runtime::normalize_engine_options(std::move(engine_options), architecture, offloaded_experts);
 }
 
@@ -743,6 +753,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
         impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
+    if (runtime::dry_active(resolved_sampling) && !impl_->qwen4) {
+        throw std::invalid_argument("DRY sampling requires a Qwen4Exp model");
+    }
     const auto in_domain = [&](TokenId id) {
         return id >= 0 && static_cast<std::uint64_t>(id) < impl_->model_metadata.vocab_size;
     };
@@ -767,6 +780,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
     const double prepare_seconds = prompt.impl_->prepare.seconds;
     if (resolved_options.execution.requested_output_tokens == 0) {
+        // Answered here without the core, but only by an Engine that would accept the request: after stop() or a
+        // failure a zero-token request is refused as Unavailable like any other.
+        if (!is_available()) { throw RequestError(RequestErrorKind::Unavailable, "inference engine is unavailable"); }
         struct ImmediateSubmission {
             GenerationResult result;
             OutputConsumerMode consumer_mode = OutputConsumerMode::Aggregate;

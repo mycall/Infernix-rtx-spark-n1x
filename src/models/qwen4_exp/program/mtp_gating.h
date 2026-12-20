@@ -392,7 +392,7 @@ struct RoundCostModel {
 [[nodiscard]] inline constexpr std::int32_t bucket_verify_width(std::int32_t width,
                                                                 std::int32_t max_width) noexcept {
     if (width <= 8 || width >= max_width) { return std::min(width, max_width); }
-    constexpr std::int32_t kBuckets[] = {10, 12, 16, 20, 24, 28, 32};
+    constexpr std::int32_t kBuckets[] = {10, 12, 16, 20, 24, 28, 32, 40, 48, 64};
     for (const std::int32_t b : kBuckets) {
         if (b >= width) { return std::min(b, max_width); }
     }
@@ -414,7 +414,7 @@ struct RoundCostModel {
     if (width <= 8) { return width; }
     const std::int32_t clamped = std::min(width, max_width);
     if (clamped == max_width) { return max_width; }
-    constexpr std::int32_t kBuckets[] = {32, 28, 24, 20, 16, 12, 10, 8};
+    constexpr std::int32_t kBuckets[] = {64, 48, 40, 32, 28, 24, 20, 16, 12, 10, 8};
     for (const std::int32_t b : kBuckets) {
         if (b <= clamped) { return b; }
     }
@@ -585,6 +585,96 @@ struct RootForkSidesDecision {
     return out;
 }
 
+// Selects 0..kMaxRootForkSides distinct alternative step-0 tokens in descending candidate order
+// for a greedy DFlash2 row based on step-0 temperature-1 softmax confidence `p0`
+// (`p0 >= 0.85 -> 0`, `[0.65, 0.85) -> 1`, `[0.40, 0.65) -> 2`, `< 0.40 -> 3`), preserving
+// the QSA block-boundary guard `(position % ratio) == (ratio - 2)`.
+[[nodiscard]] inline RootForkSidesDecision choose_greedy_root_fork_sides(
+    std::int32_t main_token, std::span<const std::int32_t> candidates, float p0,
+    std::int32_t position, std::int32_t ratio,
+    std::int32_t max_sides = kMaxRootForkSides) noexcept {
+    if (ratio > 1 && (position % ratio) == (ratio - 2)) { return {}; }
+    if (candidates.size() < 2 || max_sides <= 0 || !std::isfinite(p0) || p0 >= 0.85F) { return {}; }
+    const std::int32_t tier = p0 >= 0.65F ? 1 : (p0 >= 0.40F ? 2 : 3);
+    const std::int32_t want = std::min({tier, max_sides, kMaxRootForkSides});
+    RootForkSidesDecision out{};
+    for (const std::int32_t tok : candidates) {
+        if (tok < 0 || tok == main_token) { continue; }
+        bool dup = false;
+        for (std::int32_t j = 0; j < out.count; ++j) {
+            if (out.side_tokens[static_cast<std::size_t>(j)] == tok) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) { continue; }
+        out.side_tokens[static_cast<std::size_t>(out.count++)] = tok;
+        if (out.count >= want) { break; }
+    }
+    return out;
+}
+
+inline constexpr std::int32_t kMaxLiteTreeSides = ops::kSpeculativeTreeMaxPaths - 1;
+
+struct LiteTreeDecision {
+    std::int32_t count = 0;
+    std::array<std::int32_t, kMaxLiteTreeSides> side_tokens{};
+    std::array<std::int32_t, kMaxLiteTreeSides> side_parents{};
+};
+
+// LiteTree-style multi-level greedy tree builder for DFlash2: inspects per-step confidence and
+// candidates across levels j = 0 .. n-1 while cumulative reach >= 0.35, attaching 1..3 alternative
+// tokens at low-confidence levels (p_j < 0.85) to their parent column j (0 = root, 1..n-1 = main
+// chain), within `max_sides` and `kSpeculativeTreeMaxPaths - 1` leaf paths.
+[[nodiscard]] inline LiteTreeDecision choose_greedy_lite_tree(
+    std::span<const std::int32_t> drafts, std::span<const std::int32_t> candidates,
+    std::int32_t cand_stride, std::span<const float> confidence, std::int32_t position,
+    std::int32_t ratio, std::int32_t max_sides = kMaxLiteTreeSides) noexcept {
+    LiteTreeDecision out{};
+    const auto n = static_cast<std::int32_t>(drafts.size());
+    const std::int32_t limit = std::min({max_sides, kMaxLiteTreeSides});
+    if (n < 1 || limit <= 0 || cand_stride < 2 ||
+        static_cast<std::int32_t>(confidence.size()) < n ||
+        static_cast<std::int32_t>(candidates.size()) < n * cand_stride) {
+        return out;
+    }
+    double reach = 1.0;
+    for (std::int32_t j = 0; j < n && j <= 2 && out.count < limit; ++j) {
+        const float pj = confidence[static_cast<std::size_t>(j)];
+        if (!std::isfinite(pj)) { break; }
+        const bool qsa_safe = ratio <= 1 || (((position + j) % ratio) != (ratio - 2));
+        const double min_reach = j == 0 ? 0.0 : 0.55;
+        const float max_p      = j == 0 ? 0.85F : 0.70F;
+        if (qsa_safe && reach >= min_reach && pj < max_p) {
+            const std::int32_t tier =
+                j == 0 ? (pj >= 0.65F ? 1 : (pj >= 0.40F ? 2 : 3)) : 1;
+            const std::int32_t want = std::min(tier, limit - out.count);
+            const std::int32_t main_tok = drafts[static_cast<std::size_t>(j)];
+            const std::int32_t base     = j * cand_stride;
+            std::int32_t added          = 0;
+            for (std::int32_t ci = 0; ci < cand_stride && added < want; ++ci) {
+                const std::int32_t tok = candidates[static_cast<std::size_t>(base + ci)];
+                if (tok < 0 || tok == main_tok) { continue; }
+                bool dup = false;
+                for (std::int32_t prev = 0; prev < out.count; ++prev) {
+                    if (out.side_parents[static_cast<std::size_t>(prev)] == j &&
+                        out.side_tokens[static_cast<std::size_t>(prev)] == tok) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) { continue; }
+                out.side_tokens[static_cast<std::size_t>(out.count)]  = tok;
+                out.side_parents[static_cast<std::size_t>(out.count)] = j;
+                ++out.count;
+                ++added;
+            }
+        }
+        reach *= std::clamp(static_cast<double>(pj), 0.0, 1.0);
+    }
+    return out;
+}
+
 // Prunes `proposed_sides` (`0..kMaxRootForkSides` from choose_root_fork_sides) to the count `s`
 // maximizing expected committed tokens per unit round time `(base_tokens + gain(s)) / cost(s)`
 // under the lane's empirical step-0 rejection rate `1 - main_first_accept` and MoE coupon-collector
@@ -635,6 +725,62 @@ struct RootForkSidesDecision {
         }
     }
     return best_s;
+}
+
+// LiteTree-style multi-level sampled tree builder for DFlash2 (transport = 0, without-replacement):
+// level 0 uses choose_root_fork_sides + profitable_root_fork_sides; levels j = 1..2 with
+// reach >= 0.55 and top-1 prob < 0.70 attach 1 without-replacement alternative to parent j.
+[[nodiscard]] inline LiteTreeDecision choose_sampled_lite_tree(
+    std::span<const std::int32_t> drafts, std::span<const std::int32_t> candidates,
+    std::span<const float> q, std::int32_t cand_stride, std::span<const double> chain_accept,
+    std::int32_t position, std::int32_t ratio, std::uint64_t seed, std::int32_t experts,
+    std::int32_t top_k, double dense_equiv, std::int32_t max_sides = kMaxLiteTreeSides) noexcept {
+    LiteTreeDecision out{};
+    const auto n             = static_cast<std::int32_t>(drafts.size());
+    const std::int32_t limit = std::min({max_sides, kMaxLiteTreeSides});
+    if (n < 1 || limit <= 0 || cand_stride < 2 ||
+        static_cast<std::int32_t>(candidates.size()) < n * cand_stride ||
+        static_cast<std::int32_t>(q.size()) < n * cand_stride) {
+        return out;
+    }
+    const auto dec0 = choose_root_fork_sides(
+        drafts[0], candidates.subspan(0, cand_stride), q.subspan(0, cand_stride), position, ratio,
+        seed, std::min(limit, kMaxRootForkSides));
+    const std::int32_t keep0 = profitable_root_fork_sides(
+        drafts[0], candidates.subspan(0, cand_stride), q.subspan(0, cand_stride),
+        std::span<const std::int32_t>(dec0.side_tokens.data(), dec0.count), dec0.count,
+        chain_accept, n, experts, top_k, dense_equiv);
+    for (std::int32_t k = 0; k < keep0; ++k) {
+        out.side_tokens[static_cast<std::size_t>(out.count)]  = dec0.side_tokens[static_cast<std::size_t>(k)];
+        out.side_parents[static_cast<std::size_t>(out.count)] = 0;
+        ++out.count;
+    }
+    const auto max_prob = [&](std::int32_t j) noexcept {
+        float mp = 0.0F;
+        const std::size_t base = static_cast<std::size_t>(j) * cand_stride;
+        for (std::int32_t ci = 0; ci < cand_stride; ++ci) {
+            const float p = q[base + ci];
+            if (std::isfinite(p) && p > mp) { mp = p; }
+        }
+        return mp;
+    };
+    double reach = std::clamp(static_cast<double>(max_prob(0)), 0.0, 1.0);
+    for (std::int32_t j = 1; j < n && j <= 2 && out.count < limit; ++j) {
+        const float mp = max_prob(j);
+        if (reach >= 0.55 && mp > 0.0F && mp < 0.70F) {
+            const std::size_t base = static_cast<std::size_t>(j) * cand_stride;
+            const auto decj = choose_root_fork_sides(
+                drafts[static_cast<std::size_t>(j)], candidates.subspan(base, cand_stride),
+                q.subspan(base, cand_stride), position + j, ratio, seed, 1);
+            if (decj.count > 0) {
+                out.side_tokens[static_cast<std::size_t>(out.count)]  = decj.side_tokens[0];
+                out.side_parents[static_cast<std::size_t>(out.count)] = j;
+                ++out.count;
+            }
+        }
+        reach *= std::clamp(static_cast<double>(mp), 0.0, 1.0);
+    }
+    return out;
 }
 
 // Optimal max draft length K in [0, most] for a B=1 device-gated MTP chain: step 1 runs
@@ -717,6 +863,62 @@ inline void build_root_fork_tree_row(ops::SpeculativeTreeRow& row, std::int32_t 
 
 inline void build_root_fork_tree_row(ops::SpeculativeTreeRow& row, std::int32_t main_depth, bool has_side) noexcept {
     build_root_fork_tree_row(row, main_depth, has_side ? 1 : 0);
+}
+
+// Builds a multi-level LiteTree SpeculativeTreeRow (transport = 0): path 0 is the main chain
+// `0..main_depth`; each side column `s = main_depth + 1 + k` attaches to `side_parents[k]`
+// (`0 <= parent < main_depth`) at depth `parent + 1`, forming leaf path `1 + k`.
+inline void build_lite_tree_row(ops::SpeculativeTreeRow& row, std::int32_t main_depth,
+                                std::span<const std::int32_t> side_parents) noexcept {
+    std::memset(&row, 0, sizeof(row));
+    std::fill(std::begin(row.parent), std::end(row.parent), static_cast<std::int8_t>(-1));
+    std::fill(std::begin(row.first_child), std::end(row.first_child), static_cast<std::int8_t>(-1));
+    std::fill(std::begin(row.next_sibling), std::end(row.next_sibling), static_cast<std::int8_t>(-1));
+    const std::int32_t sides =
+        std::min<std::int32_t>(static_cast<std::int32_t>(side_parents.size()), kMaxLiteTreeSides);
+    row.main_depth = main_depth;
+    row.tree       = sides > 0 ? 1 : 0;
+    row.transport  = 0;
+    row.sampled    = 0;
+    for (std::int32_t c = 1; c <= main_depth; ++c) {
+        row.parent[c]          = static_cast<std::int8_t>(c - 1);
+        row.depth[c]           = static_cast<std::int8_t>(c);
+        row.first_child[c - 1] = static_cast<std::int8_t>(c);
+        row.sibling_index[c]   = 0;
+        row.path_columns[0][c] = static_cast<std::int8_t>(c);
+    }
+    row.path_length[0] = static_cast<std::int8_t>(main_depth + 1);
+    row.owned_from[0]  = 0;
+    row.nodes          = main_depth + 1 + sides;
+    row.paths          = 1 + sides;
+
+    std::array<std::int32_t, ops::kSpeculativeTreeMaxNodes> last_child{};
+    std::array<std::int32_t, ops::kSpeculativeTreeMaxNodes> child_count{};
+    last_child.fill(-1);
+    for (std::int32_t p = 0; p < main_depth; ++p) {
+        last_child[p]  = p + 1;
+        child_count[p] = 1;
+    }
+    for (std::int32_t k = 0; k < sides; ++k) {
+        const std::int32_t s = main_depth + 1 + k;
+        const std::int32_t p = std::clamp<std::int32_t>(side_parents[static_cast<std::size_t>(k)], 0,
+                                                      std::max<std::int32_t>(0, main_depth - 1));
+        row.parent[s]        = static_cast<std::int8_t>(p);
+        row.depth[s]         = static_cast<std::int8_t>(p + 1);
+        if (last_child[p] < 0) {
+            row.first_child[p] = static_cast<std::int8_t>(s);
+        } else {
+            row.next_sibling[last_child[p]] = static_cast<std::int8_t>(s);
+        }
+        last_child[p]                      = s;
+        row.sibling_index[s]               = static_cast<std::int8_t>(child_count[p]++);
+        row.path_length[1 + k]             = static_cast<std::int8_t>(p + 2);
+        row.owned_from[1 + k]              = static_cast<std::int8_t>(p + 1);
+        for (std::int32_t c = 0; c <= p; ++c) {
+            row.path_columns[1 + k][c] = static_cast<std::int8_t>(c);
+        }
+        row.path_columns[1 + k][p + 1] = static_cast<std::int8_t>(s);
+    }
 }
 
 // Calibrates a binned per-step acceptance rate for D-Cut. Greedy chains use the bin table

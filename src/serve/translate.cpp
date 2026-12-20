@@ -97,8 +97,10 @@ std::string render_tool_definition(const ToolDefinition& tool) {
     }
     using Json  = RequestJson;
     Json schema = Json::parse(tool.input_schema_json);
-    Json function{{"name", tool.name}, {"parameters", std::move(schema)}, {"strict", tool.strict}};
+    Json function{{"name", tool.name}};
     if (!tool.description.empty()) { function["description"] = tool.description; }
+    function["parameters"] = std::move(schema);
+    if (tool.strict) { function["strict"] = true; }
     if (tool.input_examples_json) {
         function["input_examples"] = Json::parse(*tool.input_examples_json);
     }
@@ -431,7 +433,7 @@ infernix::PromptInput to_prompt_input(const GenerationRequest& request,
 infernix::RequestOptions to_request_options(const GenerationRequest& request,
                                           const ServeOptions& server,
                                           const ResolvedPromptSemantics& semantics,
-                                          bool allow_prefix_reuse) {
+                                          bool allow_prefix_reuse, std::string_view architecture) {
     infernix::RequestOptions options;
     options.constraint                        = request.constraint;
     options.tool_choice                       = request.tool_choice;
@@ -453,9 +455,19 @@ infernix::RequestOptions to_request_options(const GenerationRequest& request,
         // A token constraint owns every output step, so the guard's injected close has no room.
         if (request.token_constraint.empty()) { options.execution.thinking.loop = server.reasoning_loop; }
     }
+    // The content guard is not a thinking feature: an answer can run away with or without reasoning.
+    if (request.token_constraint.empty()) { options.execution.thinking.content_guard = server.content_guard; }
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
     options.output.raw                     = false;
+    // Qwen's Automatic mode uses a lazy tool grammar even for loose parallel auto calls.
+    // GenerationRequest classifies only request-driven constraints: Inkling's equivalent
+    // mode is genuinely unconstrained. Use the loaded architecture, never the public alias,
+    // so presentation does not ask Qwen's grammar for incompatible special-token output.
+    const bool qwen_lazy_tools = !request.tools.empty() &&
+        (architecture == "Qwen3_5ForCausalLM" ||
+         architecture == "Qwen3_5MoeForCausalLM" || architecture == "Qwen4ExpForCausalLM");
     options.output.preserve_special_tokens = !request.constraint && !request.constrains_tools() &&
+                                             !qwen_lazy_tools &&
                                              (request.uses_tools() || request.has_tool_history());
     options.output.tool_name_max_length = static_cast<std::uint32_t>(request.tool_name_max_length);
     options.output.tolerant_tool_calls  = server.tolerant_tool_calls;

@@ -19,6 +19,7 @@ For Windows on ARM64 with CUDA 13.5, see [N1X setup and serving](docs/serving.md
 |---|---|---|---|
 | **Qwen3.8-Flash-Next** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ](https://huggingface.co/eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ) | `FastQ-RHT16` (`69.999 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP. |
 | **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) | `FastQ-RHT16` (`21.2 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP, DFlash2. |
+| **Qwen4-35B-A3B (Dense8)** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | `Dense8` (`21.8 GiB`), `--vision`, W4A16 two-term A4R experts, PLE n-gram volume, MTP, DFlash2. |
 | **Qwen4-35B-A3B DFlash2** | `Qwen4ExpForCausalLM` (draft) | [eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix) | Companion DFlash2 draft artifact (`525 MiB`) for `Qwen4-35B-A3B` via `--spec dflash2 --draft-model`. |
 | **Inkling 2 Mini** | — | [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | Pre-converted `.infernix` artifact. |
 | **Qwen3.5 / Qwen3.6 / Qwen3.8** | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | [huggingface.co/wallawalla47](https://huggingface.co/wallawalla47) | Dense and MoE checkpoints. |
@@ -57,15 +58,55 @@ Start the server with any `.infernix` artifact:
   --host 0.0.0.0 --port 8000
 ```
 
-Or launch the `Qwen3.8-Flash-Next` (`FastQ-RHT16`) or `Qwen4-35B-A3B` (`FastQ-RHT16`) preset via [`tools/run_server.sh`](tools/run_server.sh) or [`tools/run_qwen4_35b.sh`](tools/run_qwen4_35b.sh):
+Or launch the `Qwen3.8-Flash-Next` (`FastQ-RHT16`) or `Qwen4-35B-A3B` (`FastQ-RHT16`, `Dense8`) preset via [`tools/run_qwen3.8_fn.sh`](tools/run_qwen3.8_fn.sh) or [`tools/run_qwen4_35b.sh`](tools/run_qwen4_35b.sh):
 
 ```bash
-./tools/run_server.sh fastq
-./tools/run_qwen4_35b.sh
-SPEC_BACKEND=dflash2 ./tools/run_qwen4_35b.sh
+./tools/run_qwen3.8_fn.sh fastq
+./tools/run_qwen4_35b.sh --variant dense8
+SPEC_BACKEND=dflash2 ./tools/run_qwen4_35b.sh --variant dense8
 ```
 
 See [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md) and [HTTP Serving](docs/serving.md) for concurrency queueing (`--pending-timeout-ms`, `--max-pending-requests`), PLE cache sizing (`--ngram-cache-mib`), and `INFERNIX_DRAFT_EXPERT_PRUNE`.
+
+### Serving Recipes & Launch Presets
+
+Ready-to-use server configurations live in [`recipes/`](recipes/README.md): TOML files read by
+`infernix-serve --config`, one per window and concurrency plan for `Qwen3.8-Flash-Next`,
+`Qwen4-35B-A3B`, and Inkling 2 Mini. Each recipe fixes the KV dtype, expert activation policy,
+context window, lane count, prefill chunk, n-gram cache, and speculation profile. The scripts in
+[`presets/`](presets/README.md) start the server with one recipe and its matching artifact:
+
+```bash
+ninja -C build-native infernix-serve
+
+# Qwen4-35B-A3B (FastQ-RHT16): one session at the full native 1M-token window
+./presets/qwen4-35b-a3b-1m-1lane.sh
+
+# Qwen3.8-Flash-Next (FastQ-RHT16): four sessions sharing a 524K-token KV pool, on port 8000
+PORT=8000 ./presets/qwen3.8-fastq-262k-4lane-524k-pool.sh
+```
+
+The presets resolve artifacts from `<repo>/models` by default. To serve from a shared model
+directory, set `MODELS_DIR`, or point `MODEL` and `NGRAM` at the artifact and n-gram volume
+directly:
+
+```bash
+MODELS_DIR=/opt/etc/models ./presets/qwen4-35b-a3b-262k-1lane.sh
+```
+
+Recipes can also be invoked without a preset. The artifact and n-gram volume always go on the
+command line; the TOML keys are the long option names without the leading `--`:
+
+```bash
+INFERNIX_EXPERTS_ON_GPU=1 \
+./build-native/apps/infernix-serve /path/to/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix \
+  --ngram-volume /path/to/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram \
+  --config recipes/qwen4-35b-a3b-1m-1lane.toml
+```
+
+Command-line options override the recipe file, but a flag set in the file cannot be turned off
+from the command line. Add `--plan` to print the resolved startup memory plan (weights, KV pool,
+workspace) before any weights load — useful for multi-lane plans near the unified-memory limit.
 
 ### LoRA Adapters (`Qwen4-35B-A3B` Multilingual Fix)
 
@@ -124,12 +165,13 @@ Measured on `Qwen3.8-Flash-Next` (`FastQ-RHT16`, `int8` KV cache, `68.8 GiB` GPU
 
 ## Documentation
 
-Notice: Correct documentation for DGX Spark is in progress. Join the [Discord channel](https://discord.gg/4c5ZJ8rjtw) if you have a question.
-
+> **Note:** Documentation for the DGX Spark build is in progress. Join the [Discord channel](https://discord.gg/4c5ZJ8rjtw) with any questions.
 
 **User Guides**
 - [CLI Guide](docs/cli.md)
 - [HTTP Serving & API Reference](docs/serving.md)
+- [Serving Recipes](recipes/README.md)
+- [Launch Presets](presets/README.md)
 - [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md)
 - [Weight Conversion Guide](docs/weight-conversion.md)
 - [Perplexity & Quality Evaluation](docs/perplexity.md)

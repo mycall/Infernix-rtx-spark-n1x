@@ -8,7 +8,17 @@
 #include <string>
 #include <vector>
 
+namespace infernix::artifact {
+struct Directory;
+}
+
+namespace infernix::models {
+struct LoadOptions;
+}
+
 namespace infernix::models::qwen4_exp {
+
+struct TextConfig;
 
 namespace execution {
 class Parameters;
@@ -16,19 +26,30 @@ class Parameters;
 
 // The dense kernels an artifact's GDN q/k/v/z projection runs: one family per kernel set, so every
 // GGUF block format (one exact A16 kernel family, design 19.3.25) is one configuration.
-enum class DenseKernels : std::uint8_t { Bf16, Q8, Fp8Row, Nvfp4, Ggml, Mxfp8, Other };
+enum class DenseKernels : std::uint8_t { Bf16, Q8, Fp8Row, Nvfp4, Ggml, Mxfp8, Mxfp6, Other };
 
 [[nodiscard]] DenseKernels dense_kernels(QType qtype) noexcept;
 
 // What a Qwen3.8-Flash-Next fast path is qualified by (docs/maintainer/model-quality.md section 6):
 // the kernels it runs on (the dense family and whether the routed experts take 4-bit activations)
 // and the KV format. Approval follows the kernels (6.1): every artifact of a configuration shares it.
+// The model geometry, by its hidden width: Qwen3.8-Flash-Next's 2,560 and Qwen4-35B-A3B's 2,048. A geometry runs
+// its own kernel set (the 2,048-hidden MoE artifact's Q8/BF16 dense and routed experts), so a path certified on one
+// is not the other's.
+inline constexpr std::uint32_t kFlashNextHidden = 2560;
+inline constexpr std::uint32_t kQwen4MoeHidden  = 2048;
+
 struct FastPathConfiguration {
     DenseKernels dense = DenseKernels::Bf16;
     bool a4_experts    = false; // W4A4 experts (NVFP4 with activation scales), else 16-bit activations
     KvCacheStorage kv  = KvCacheStorage::Int8Group64;
+    std::uint32_t hidden = kFlashNextHidden; // the model geometry, by its hidden width
 
-    bool operator==(const FastPathConfiguration&) const = default;
+    // The qualifications stay per kernel configuration (dense family, expert precision, KV format); the geometry is
+    // read by a path that cares (mtp-rows, the 2,048-hidden Qwen4-35B-A3B's), not by the equality.
+    bool operator==(const FastPathConfiguration& other) const {
+        return dense == other.dense && a4_experts == other.a4_experts && kv == other.kv;
+    }
 };
 
 // For example "Q8 dense, 4-bit expert activations, int8 KV".
@@ -36,6 +57,8 @@ struct FastPathConfiguration {
 
 [[nodiscard]] FastPathConfiguration fast_path_configuration(const execution::Parameters& parameters,
                                                             const EngineOptions& options);
+[[nodiscard]] FastPathConfiguration fast_path_configuration(const artifact::Directory& directory,
+                                                            const models::LoadOptions& load, KvCacheStorage kv);
 
 // Whether the path acts in this configuration under these options at all.
 [[nodiscard]] bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration,
@@ -59,8 +82,14 @@ struct FastPathSelection {
     [[nodiscard]] bool request_invariant() const noexcept;
 };
 
+[[nodiscard]] bool expert_a4_residual_decode_supported(const TextConfig& text,
+                                                       const models::LoadOptions& load) noexcept;
+
 // The qualified paths that apply when options.fast_paths is set, plus every
 // options.fast_path_candidates entry (qualification runs), which must apply.
+[[nodiscard]] FastPathSelection select_fast_paths(const FastPathConfiguration& configuration, const TextConfig& text,
+                                                  const models::LoadOptions& load, bool has_output_head_screen,
+                                                  const EngineOptions& options);
 [[nodiscard]] FastPathSelection select_fast_paths(const execution::Parameters& parameters,
                                                   const EngineOptions& options);
 
@@ -86,11 +115,13 @@ struct A8Routes {
     // codec (ops::offloaded_moe::WideA16::kA8, which needs their 8-bit narrow route), in place of
     // expert-a4-residual's A4 terms, ggml-bf16-prefill's BF16 tiles or the exact route.
     bool ggml_dense_prefill = false;
+    bool q8_dense_prefill   = false;
     bool mxfp8_dense        = false;
     bool experts_prefill    = false;
 
     [[nodiscard]] bool any() const noexcept {
-        return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || mxfp8_dense || experts_prefill;
+        return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || q8_dense_prefill ||
+               mxfp8_dense || experts_prefill;
     }
     // Adds the routes to the Forward's flags.
     void apply(execution::ForwardFastPaths& fast) const noexcept;

@@ -3,6 +3,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "infernix/ops/gated_rmsnorm.h"
 
 #include <cuda_runtime.h>
 
@@ -94,6 +95,12 @@ enum class LinearRoutes : std::uint16_t {
     /// mxfp8-a8: MXFP8 weights (fp8_e4m3fn_g32_e8m0) at prefill widths with single-term E4M3 + UE8M0
     /// block-32 activations on the block-scaled FP8 Tensor Core path.
     Mxfp8A8 = 2048,
+    /// mxfp6-a8: MXFP6 weights (mxfp6_{e3m2,e2m3}_g32_e8m0) at prefill widths with single-term E4M3 +
+    /// UE8M0 block-32 activations on the native sm_121a mxf8f6f4 Tensor Core path.
+    Mxfp6A8 = 4096,
+    /// q8-a8: Q8_G32_FP16 weights at prefill widths with per-32-element int8 activations on the
+    /// int8 Tensor Core path (ops/linear/q8/q8_a8.h; LOSSY, opt-in under --a8-activations).
+    Q8A8 = 8192,
 };
 
 [[nodiscard]] constexpr LinearRoutes operator|(LinearRoutes a, LinearRoutes b) noexcept {
@@ -105,7 +112,7 @@ enum class LinearRoutes : std::uint16_t {
 }
 
 [[nodiscard]] constexpr bool valid_linear_routes(LinearRoutes routes) noexcept {
-    return (static_cast<std::uint16_t>(routes) & ~std::uint16_t{4095}) == 0;
+    return (static_cast<std::uint16_t>(routes) & ~std::uint16_t{16383}) == 0;
 }
 
 [[nodiscard]] constexpr bool valid_linear_policy(LinearPolicy policy) noexcept {
@@ -188,6 +195,13 @@ enum class LinearRoutes : std::uint16_t {
  * `input_rows`, a multiple of 128 (the activation's single E4M3 plane and per-32-value UE8M0 scales).
  */
 [[nodiscard]] std::size_t linear_mxfp8_a8_workspace_bytes(std::int32_t input_rows,
+                                                          std::int32_t tokens);
+
+/**
+ * The transient bytes LinearRoutes::Mxfp6A8 needs for a call of `tokens` columns of K =
+ * `input_rows`, a multiple of 128 (the activation's single E4M3 plane and per-32-value UE8M0 scales).
+ */
+[[nodiscard]] std::size_t linear_mxfp6_a8_workspace_bytes(std::int32_t input_rows,
                                                           std::int32_t tokens);
 
 /**
@@ -332,5 +346,18 @@ inline constexpr std::int32_t kQsaGroupSegments = 6;
                                               LinearPolicy policy) noexcept;
 void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, LinearPolicy policy,
                       WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
+
+/**
+ * Evaluates gated_rmsnorm over `x` ([head_dim, (K/head_dim)*T]) with `norm_weight` ([head_dim]),
+ * gate `z` ([K, T]), and feeds the result directly into `w` (`[N, K]`) -> `out` (`[N, T]`) when
+ * supported by the NVFP4 1-term A4 TMA route.
+ */
+[[nodiscard]] bool linear_gated_rmsnorm_supported(const Weight& w, const Tensor& norm_weight,
+                                                  std::int32_t head_dim, LinearPolicy policy,
+                                                  LinearRoutes routes, std::int32_t columns) noexcept;
+void linear_gated_rmsnorm(const Tensor& x, const Tensor& z, const Tensor& norm_weight,
+                          std::int32_t head_dim, RmsGate gate, float eps, const Weight& w,
+                          Tensor& out, LinearPolicy policy, WorkspaceArena& workspace,
+                          cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
 
 } // namespace infernix::ops

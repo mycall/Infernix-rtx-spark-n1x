@@ -1,9 +1,13 @@
 #include "models/qwen4_exp/execution/parameters.h"
 
+#include "core/device.h"
 #include "core/weight_view.h"
 #include "infernix/ops/lossless_lora.h"
 
+#include <cuda_runtime.h>
+
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -407,6 +411,17 @@ Parameters::Parameters(const Model& source) : model(source) {
     if (source.lora() != nullptr && source.lora()->output_head) {
         output_head_lora = prepare_output_head_lora(*source.lora(), c.lossless);
     }
+    if (const char* env = std::getenv("INFERNIX_TIERED_LM_HEAD");
+        env != nullptr && env[0] == '1' && env[1] == '\0' && c.hidden_size == 2048 && !output_head_lora && !c.lossless) {
+        const bool ok_q8   = output_head_q8 && !output_head_q8->is_ggml() &&
+                             output_head_q8->weight.qtype == QType::Q8_G32_FP16;
+        const bool ok_bf16 = !output_head_q8 && output_head.data != nullptr && output_head.dtype == DType::BF16;
+        if (ok_q8 || ok_bf16) {
+            output_head_tiered = ops::build_tiered_lm_head(
+                ok_bf16 ? output_head : Tensor{}, ok_q8 ? output_head_q8->weight : Weight{},
+                static_cast<std::int32_t>(source.resources().public_token_count), nullptr);
+        }
+    }
     final_mixer     = prepare.hc(w.final_mixer);
 
     const auto banks = source.expert_banks();
@@ -432,9 +447,16 @@ Parameters::Parameters(const Model& source) : model(source) {
         lossless_scales_ = DeviceBuffer(per_layer * banks.size());
         for (std::size_t i = 0; i < banks.size(); ++i) {
             std::vector<ops::offloaded_moe::ExpertScales> scales(c.moe.experts);
-            const float* m = banks[i].planes.multipliers;
-            if (banks[i].planes.gate_up_format == QType::NVFP4_MUL && m == nullptr) {
+            const float* raw_m = banks[i].planes.multipliers;
+            if (banks[i].planes.gate_up_format == QType::NVFP4_MUL && raw_m == nullptr) {
                 throw std::invalid_argument("Qwen4Exp lossless: an NVFP4 bank without its multipliers");
+            }
+            std::vector<float> host_m;
+            const float* m = nullptr;
+            if (raw_m != nullptr) {
+                host_m.resize(3 * std::size_t(c.moe.experts));
+                CUDA_CHECK(cudaMemcpy(host_m.data(), raw_m, host_m.size() * sizeof(float), cudaMemcpyDefault));
+                m = host_m.data();
             }
             const bool a4 = c.design_reference && banks[i].activation == ops::offloaded_moe::ExpertActivation::kA4;
             if (a4 && (banks[i].planes.gate_up_format != QType::NVFP4_MUL || banks[i].scales.size() != c.moe.experts)) {

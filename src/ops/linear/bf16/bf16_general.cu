@@ -20,7 +20,11 @@ constexpr std::int32_t kSkinnySmallNPreload = 16; // chunks per lane: K <= 4096
 
 template <int Tokens>
 void bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    if (weight.n <= kSkinnySmallNRows && weight.k <= 8 * 32 * kSkinnySmallNPreload) {
+    // <=96 rows with K<=2048 (e.g. Qwen4-35B GDN control [64, 2048]): 4 warps/CTA gives <=24 CTAs on GB10
+    // so pdl::enter() triggers recurrent_batch_update_kernel immediately, with exact Preload=8 (no wasted regs).
+    if (weight.n <= 96 && weight.k <= 8 * 32 * 8) {
+        launch_bf16_skinny_gemv<Tokens, 4, 1, 8>(x, weight, out, stream);
+    } else if (weight.n <= kSkinnySmallNRows && weight.k <= 8 * 32 * kSkinnySmallNPreload) {
         launch_bf16_skinny_gemv<Tokens, 2, 1, kSkinnySmallNPreload>(x, weight, out, stream);
     } else {
         launch_bf16_skinny_gemv<Tokens, 8, 2, 0>(x, weight, out, stream);
@@ -53,6 +57,13 @@ void bf16_general_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaS
     if ((out.dtype == DType::BF16 || out.dtype == DType::FP32) && N > 0 && K > 0 && (N % 32) == 0 &&
         (K % 128) == 0 && reinterpret_cast<std::uintptr_t>(weight.qdata) % 16 == 0 &&
         reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0) {
+        if (out.dtype == DType::BF16 && T >= 512 && N >= 64 && (N % 64) == 0 && K <= 256) {
+            with_linear_output(out, N, [&](auto output) {
+                launch_bf16_a16_tma_mma<Bf16A16TmaR64T128K64S2Rows>(
+                    bf16_a16_operands(x, weight), output, LinearIdentityEpilogue{}, stream);
+            });
+            return;
+        }
         with_linear_output(out, N, [&](auto output) {
             launch_bf16_a16_mma<Bf16A16MmaR32T32K128S3>(bf16_a16_operands(x, weight), output,
                                                        LinearIdentityEpilogue{}, stream);
