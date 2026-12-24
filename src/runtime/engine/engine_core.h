@@ -130,7 +130,8 @@ public:
 
     EngineCore(Instance& instance, DeviceContext& device, const EngineOptions& options)
         : instance_(instance), device_(device), max_context_(options.max_context),
-          max_concurrency_(options.max_concurrency), decision_lanes_(options.decision_lanes),
+          prefill_chunk_(options.prefill_chunk), max_concurrency_(options.max_concurrency),
+          decision_lanes_(options.decision_lanes),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
@@ -3276,6 +3277,7 @@ private:
     Instance& instance_;
     DeviceContext& device_;
     const std::uint32_t max_context_;
+    const std::uint32_t prefill_chunk_ = 0;
     const std::uint32_t max_concurrency_;
     const std::uint32_t decision_lanes_ = 0;
     const std::size_t max_outstanding_;

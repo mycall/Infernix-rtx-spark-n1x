@@ -769,6 +769,11 @@ struct EngineOptions {
     std::optional<std::size_t> vram_headroom_bytes;
     bool vram_past_budget = false;
     std::uint32_t expert_tail_skip = 0;
+    // --ban-cjk (Qwen4Exp only): no sampled, verified or accepted token starts a CJK, kana, hangul or
+    // fullwidth character (text/script_ban.h), so a Vietnamese or German answer cannot switch into Chinese
+    // mid-sentence. Rows with a content constraint keep it too; a grammar that can only be satisfied
+    // with such a character fails as a dead end.
+    bool ban_cjk                       = false;
     std::uint32_t max_concurrency      = 1;
     std::uint32_t decision_lanes       = 0;
     std::uint32_t max_pending_requests = 16;
@@ -1321,6 +1326,9 @@ struct PromptOptions {
     // omits them; a message that loads one carries its definition in its own content.
     std::vector<std::string> deferred_tool_jsons;
     std::vector<std::string> withdrawn_tool_names;
+    // Optional output constraint (e.g. response_format json_schema / json_object) visible to
+    // chat templates that embed response-format settings in the prompt (Mistral V15 [MODEL_SETTINGS]).
+    std::optional<OutputConstraint> output_constraint;
     bool open_tool_names          = false;
     bool declared_parameter_names = false;
     bool open_answer              = false;
@@ -1488,6 +1496,7 @@ struct VisionImageBudget {
 struct PromptSummary {
     bool starts_in_reasoning    = false;
     bool opens_reasoning        = false;
+    bool allows_reasoning       = false;
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;
     // One entry per media item, in prompt order.

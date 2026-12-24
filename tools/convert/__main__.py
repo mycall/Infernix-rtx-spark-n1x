@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
+from . import nemochonk
 from . import qwen4_exp
 from .screen import add_screen_heads, describe_screen_heads, reconcile_screen_heads
 from .qwen3_5 import build_model
@@ -130,7 +131,7 @@ def main(argv=None):
         "--components",
         default="text",
         help="comma-separated text,vision,mtp,dflash,dflash2; dflash2 alone writes a Qwen4Exp "
-        "DFlash2 companion artifact (--model: the target checkpoint); loop alone writes a Qwen4-35B-A3B "
+        "or NemoChonk DFlash2 companion artifact (--model: the target checkpoint); loop alone writes a Qwen4-35B-A3B "
         "loop adapter (--model: the target artifact, --source loop=ckpt_best.safetensors)",
     )
     parser.add_argument(
@@ -216,11 +217,11 @@ def main(argv=None):
         else:
             base = stack.enter_context(SafetensorsSource(args.model))
         sources = SourceInputs(base, paths, stack)
-        qwen4 = loop or qwen4_exp.is_qwen4_exp(base.config)
+        qwen4 = not loop and qwen4_exp.is_qwen4_exp(base.config)
+        nemochonk_src = not loop and nemochonk.is_nemochonk(base.config, base.root)
         companion = "text" not in components
         if companion and (
-            components not in (("dflash2",), ("loop",))
-            or not qwen4
+            not (loop or (components == ("dflash2",) and (qwen4 or nemochonk_src)))
             or args.gguf
             or args.mmproj
             or args.proposal
@@ -230,8 +231,9 @@ def main(argv=None):
             or overrides
         ):
             raise ValueError(
-                "standalone loop and dflash2 components require a Qwen4Exp target "
-                "and cannot include GGUF, proposal, n-gram or resource options"
+                "without text, use --components loop with a Qwen4-35B-A3B artifact or "
+                "--components dflash2 with a Qwen4Exp or NemoChonk checkpoint; "
+                "no GGUF, proposal, screen, n-gram or resource options apply"
             )
         gguf_store = None
         if args.gguf:
@@ -252,7 +254,26 @@ def main(argv=None):
             target = base.directory.components.get("text", {}).get("config", {})
             model = build_companion(target, sources["loop"])
         elif companion:
-            model = qwen4_exp.build_dflash2_companion(base, sources["dflash2"])
+            model = (
+                nemochonk.build_dflash2_companion(base, sources["dflash2"])
+                if nemochonk_src
+                else qwen4_exp.build_dflash2_companion(base, sources["dflash2"])
+            )
+        elif nemochonk_src:
+            if (
+                args.gguf
+                or args.mmproj is not None
+                or args.proposal
+                or args.screen_heads
+                or args.ngram_out is not None
+                or args.ngram_reuse is not None
+                or overrides
+            ):
+                raise ValueError(
+                    "NemoChonk sources convert with the faithful recipe only: no GGUF, mmproj, "
+                    "proposal, screen, n-gram or resource options"
+                )
+            model = nemochonk.build_model(base, components=components)
         elif qwen4:
             # The checkpoint's own table format; a BF16 volume (tools/flash_next/ngram_bf16.py) binds the
             # table as its unquantized rows.
