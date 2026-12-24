@@ -1,21 +1,38 @@
-# N1X branch and measurements
+# N1X branches and measurements
 
-The production recipe builds the ARM64 CUDA 13.5 server with `Dockerfile.n1x`. See [serving on N1X](#hc4-w4dense-with-dflash2-on-n1x-under-wslc) for artifact layout, n-gram preparation and the loopback endpoint. Model weights and the 29,127,258,112-byte n-gram are external inputs. The Docker build creates its Ninja tree inside the build stage and needs no previous host build, WSLC image, or temporary checkout.
+Use `n1x-native`, the default branch, for the [Windows ARM64 build](../../README.md#native-windows-arm64-build-on-n1x)
+and [native serving](../../docs/serving.md#native-windows-arm64-serving-on-n1x).
+`main` mirrors the GB10 upstream. The paused `n1x-wslc` branch preserves the
+[WSLC setup](#hc4-w4dense-with-dflash2-on-n1x-under-wslc) and its history.
 
 ## Refreshing from upstream
 
 ```powershell
-git clone --branch n1x https://github.com/mycall/Infernix-rtx-spark-n1x.git
+git clone --branch n1x-native https://github.com/mycall/Infernix-rtx-spark-n1x.git
 cd Infernix-rtx-spark-n1x
 git remote add upstream https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10.git
-git fetch upstream main
-git merge upstream/main
-wslc build -f Dockerfile.n1x -t infernix:n1x .
 ```
 
-Resolve any conflicting upstream changes on the branch and test before publishing. The first N1X branch base is `f65e1a77`. The November 22–23 measurements used `ad1f9f94` on an RTX Spark N1X.
+For each refresh, start with a clean working tree in PowerShell 7. Fast-forward
+the local mirror and merge the same upstream revision into the native branch.
+
+```powershell
+git fetch upstream main &&
+git switch main &&
+git merge --ff-only upstream/main &&
+git switch n1x-native &&
+git merge upstream/main
+```
+
+Resolve conflicts and finish the merge before checking ancestry with
+`git merge-base --is-ancestor upstream/main n1x-native`. Exit code zero confirms
+the sync. Verify the native build and affected tests before publishing.
+Leave `n1x-wslc` out of routine syncs.
 
 ## Preserved experiments
+
+The original N1X branch started at `f65e1a77`. The November 22–23 measurements
+used `ad1f9f94` on an RTX Spark N1X.
 
 - [Uncached 25K to 200K prefill with 4,096- and 8,192-token chunks](20261124-long-prefill.md)
 

@@ -110,16 +110,16 @@ parallel `final`, `v2`, or `new-design` documents.
 
 ### Upstream syncs on the N1X fork
 
-On the long-lived `n1x` branch, `origin` is the N1X fork and `upstream` is
-`eugene-kamenev/Infernix-dgx-spark-gb10`. For a full sync, fetch `upstream/main` and merge it
-directly into `n1x`. The merge records the GB10 tip as an ancestor for future syncs. Reserve
-cherry-picks for a deliberately selective backport. Other branches and the fork's `main` can
-stay at their own revisions. Verify a completed full sync with
-`git merge-base --is-ancestor upstream/main n1x`.
+`origin` is the N1X fork and `upstream` is `eugene-kamenev/Infernix-dgx-spark-gb10`.
+`n1x-native` is the default branch and the active Windows ARM64 development target.
+`main` mirrors `upstream/main` by fast-forward only. Keep the paused `n1x-wslc` branch
+at its historical revision unless the user explicitly resumes WSLC work.
 
-Resolve conflicts against both the incoming engine changes and the N1X WSLC serving contract.
-Use the [N1X refresh recipe](bench/n1x/README.md#refreshing-from-upstream) and check the affected
-paths on N1X before publishing. Record both parent revisions in the dated GB10 changelog.
+For a full sync, follow the [N1X refresh recipe](bench/n1x/README.md#refreshing-from-upstream).
+Merge `upstream/main` directly into `n1x-native` to preserve ancestry. Reserve cherry-picks
+for deliberately selective backports. Reconcile incoming engine changes with the native
+Windows build and serving contract, check the affected paths on N1X before publishing,
+and record both parent revisions in the dated GB10 changelog.
 
 ### GB10 branch changelog and rebase tracking (`docs/gb10/`)
 
