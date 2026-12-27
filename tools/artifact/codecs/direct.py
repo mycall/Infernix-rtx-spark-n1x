@@ -1,4 +1,4 @@
-"""Exact BF16, FP32, INT32 and INT64 words in contiguous little-endian layout."""
+"""Exact BF16, FP32, INT32, and INT64 words in contiguous little-endian layout."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def encode_direct(tensor: torch.Tensor, format: str | DirectFormat) -> bytes:
 
     spec = _format(format)
     if not isinstance(spec, DirectFormat):
-        raise ValueError("direct encoding requires BF16, FP32, I32 or I64")
+        raise ValueError("direct encoding requires BF16, FP32, INT32, or INT64")
     expected_dtype = _DIRECT_DTYPES[spec.name]
     if tensor.dtype != expected_dtype:
         raise TypeError(
@@ -52,7 +52,7 @@ def decode_direct(
 
     spec = _format(format)
     if not isinstance(spec, DirectFormat):
-        raise ValueError("direct decoding requires BF16, FP32, I32 or I64")
+        raise ValueError("direct decoding requires BF16, FP32, INT32, or INT64")
     dims = _shape(shape)
     if len(dims) > 16:
         raise ValueError("contiguous_le_v1 supports rank 0 through 16")

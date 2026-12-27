@@ -57,6 +57,7 @@ enum class QType : std::uint16_t {
     // DQVL v3 routed-expert VQ blobs imported verbatim (vq_blob_v1: one 4 KiB-aligned record per
     // layer; decoded fused in-kernel by ops::vq_ds41_dequant / ops::moe_experts_vq).
     VQ_DS41             = 28,
+    // Signed 64-bit little-endian integers (contiguous_le_v1).
     INT64               = 29,
 };
 

@@ -50,3 +50,20 @@ include("${CMAKE_CURRENT_LIST_DIR}/screened_head/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/softmax_attention/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/sparse_moe/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/speculative_tree/sources.cmake")
+
+if(WIN32)
+  # CUDA 13.5 on ARM64 exhausted the host commit limit linking the full Ops
+  # image. Split the linear CUDA units as a group, keeping the VQ2 codebook
+  # and all its device callers in the original image. Non-RDC units stay put.
+  get_target_property(ops_sources infernix_ops SOURCES)
+  set(linear_cuda_sources ${ops_sources})
+  list(FILTER linear_cuda_sources INCLUDE REGEX "/linear/.*[.]cu$")
+  list(REMOVE_ITEM ops_sources ${linear_cuda_sources})
+  set_property(TARGET infernix_ops PROPERTY SOURCES "${ops_sources}")
+
+  add_library(infernix_linear_cuda STATIC linear/kernel_images.cu ${linear_cuda_sources})
+  infernix_internal_includes(infernix_linear_cuda)
+  infernix_cuda_archive(infernix_linear_cuda)
+  target_link_libraries(infernix_linear_cuda PRIVATE infernix_core)
+  target_link_libraries(infernix_ops PRIVATE infernix_linear_cuda)
+endif()

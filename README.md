@@ -42,6 +42,9 @@ set "PATH=%VCPKG_ROOT%\installed\arm64-windows\bin;%CUDA_PATH%\bin;%PATH%"
 build-win-arm64\apps\infernix-serve.exe --help
 ```
 
+The Windows build links the linear CUDA kernels separately to limit device-link memory.
+The server loads both CUDA images during startup alongside the model weights.
+
 The server takes Windows paths for the model shards, template and n-gram file. Give the
 first `.infernix` file as the model argument and keep its `.part-*` files in the same
 directory.
@@ -70,7 +73,7 @@ These are observed native DFlash2 serving sessions. Both snapshots had one reque
 
 See the [paired throughput comparison](docs/gb10/20261204-changelog.md) for tests with prompts through 10,240 tokens.
 
-[Upstream recipes, LoRA and Linux benchmarks](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10/blob/eec44a906/README.md)
+[Upstream recipes, LoRA and Linux benchmarks](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10/blob/cdb0b6a2b/README.md)
 
 ## Documentation
 **User Guides**

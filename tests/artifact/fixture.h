@@ -1,6 +1,7 @@
 #pragma once
 
 #include "artifact/schema.h"
+#include "test_temp_path.h"
 
 #include <nlohmann/json.hpp>
 
@@ -16,8 +17,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-
-#    include <unistd.h>
 
 namespace infernix::test::artifact_fixture {
 
@@ -50,10 +49,7 @@ struct Fixture {
 
     Fixture() : payload(1344) {
         static std::atomic<std::uint64_t> counter{0};
-        const long long process = static_cast<long long>(::getpid());
-        const std::string name =
-            "infernix-artifact-" + std::to_string(process) + "-" + std::to_string(counter.fetch_add(1));
-        directory = std::filesystem::temp_directory_path() / name;
+        directory = unique_temp_path("artifact-" + std::to_string(counter.fetch_add(1)));
         std::error_code create_error;
         std::filesystem::create_directories(directory, create_error);
         if (create_error) { throw std::runtime_error("cannot create fixture directory"); }

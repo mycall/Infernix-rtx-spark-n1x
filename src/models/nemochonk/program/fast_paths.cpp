@@ -32,7 +32,7 @@ FastPathConfiguration fast_path_configuration(const execution::Parameters& param
             break;
         }
     }
-    cfg.has_screened_head  = parameters.output_head_screen.has_value();
+    cfg.has_screened_head = parameters.target_head_screen_support().has_target_screen();
     cfg.fp8_kv_config      = text.indexer.fp8_kv_cache;
     cfg.fp8_indexer_config = text.indexer.fp8_indexer;
     return cfg;
@@ -99,7 +99,8 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     case FastPath::ExpertA4Residual: return true;
     case FastPath::Fp16GdnState: return true;
     case FastPath::PromptPv8: return configuration.fp8_kv_config || configuration.fp8_indexer_config;
-    case FastPath::QsaBlk8Pool: return true;
+    case FastPath::QsaBlk8Pool:
+    case FastPath::QsaHier64_16: return true;
     case FastPath::GdnConvFused: return true;
     case FastPath::QsaPrepareFused: return true;
     case FastPath::HcI8Residual: return true;
@@ -107,6 +108,7 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     case FastPath::BlockVerification:
     case FastPath::UniverTrees:
     case FastPath::AdaptiveMtp:
+    case FastPath::MtpRows:
     case FastPath::BatchSplitAttention:
     case FastPath::IdleWidePrefill:
     case FastPath::FreeCacheResume:

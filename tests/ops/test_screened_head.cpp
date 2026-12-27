@@ -1591,11 +1591,9 @@ INFERNIX_OP_TEST(screened_head) {
                             am = std::max(am, std::abs(sw_f32[static_cast<std::size_t>(r) * kH2048 + g * 32 + j]));
                         }
                         const float sc = am > 0.0F ? (am / 127.0F) : 1.0F;
-                        const _Float16 hsc = static_cast<_Float16>(sc);
-                        std::uint16_t hbits = 0;
-                        std::memcpy(&hbits, &hsc, 2);
+                        const std::uint16_t hbits = qw::f32_to_f16(sc);
                         sq8_scales[static_cast<std::size_t>(r) * (kH2048 / 32) + g] = hbits;
-                        const float eff_sc = static_cast<float>(hsc);
+                        const float eff_sc = qw::f16_to_f32(hbits);
                         for (int j = 0; j < 32; ++j) {
                             const float v = sw_f32[static_cast<std::size_t>(r) * kH2048 + g * 32 + j];
                             const int q   = eff_sc > 0.0F ? std::clamp(static_cast<int>(std::lround(v / eff_sc)), -127, 127) : 0;
@@ -1769,12 +1767,10 @@ INFERNIX_OP_TEST(screened_head) {
                         for (int j = 0; j < 32; ++j) {
                             am = std::max(am, std::abs(tk_f32[static_cast<std::size_t>(r) * kH2048 + g * 32 + j]));
                         }
-                        const float sc     = am > 0.0F ? (am / 127.0F) : 1.0F;
-                        const _Float16 hsc = static_cast<_Float16>(sc);
-                        std::uint16_t hb   = 0;
-                        std::memcpy(&hb, &hsc, 2);
+                        const float sc         = am > 0.0F ? (am / 127.0F) : 1.0F;
+                        const std::uint16_t hb = qw::f32_to_f16(sc);
                         tk_q8_s[static_cast<std::size_t>(r) * (kH2048 / 32) + g] = hb;
-                        const float eff_sc                                        = static_cast<float>(hsc);
+                        const float eff_sc = qw::f16_to_f32(hb);
                         for (int j = 0; j < 32; ++j) {
                             const float v = tk_f32[static_cast<std::size_t>(r) * kH2048 + g * 32 + j];
                             const int q   = eff_sc > 0.0F

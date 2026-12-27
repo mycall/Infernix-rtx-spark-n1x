@@ -204,6 +204,7 @@ def probe_thinking_off(
     """Probe supported thinking-disabled request parameter forms against the target server."""
     candidates: tuple[tuple[str, dict[str, Any]], ...] = (
         ("chat_template_kwargs.enable_thinking=false", {"chat_template_kwargs": {"enable_thinking": False}}),
+        ("reasoning_effort=none", {"reasoning_effort": "none"}),
         ("reasoning_effort=off", {"reasoning_effort": "off"}),
         (
             "chat_template_kwargs(enable_thinking=false,reasoning_effort=off)",
@@ -505,13 +506,16 @@ def main(argv: list[str] | None = None) -> int:
     cjk_controls: list[dict[str, Any]] = []
     if not args.no_cjk_controls:
         off_extra = chosen_off[1] if chosen_off is not None else {}
+        cjk_max_tokens = (
+            min(args.max_tokens, 128) if chosen_off is not None else min(args.max_tokens, 1024)
+        )
         cjk_controls = run_cjk_controls(
             args.base_url,
             model_id,
             off_extra=off_extra,
             api_key=args.api_key,
             timeout=args.timeout,
-            max_tokens=min(args.max_tokens, 128),
+            max_tokens=cjk_max_tokens,
         )
         print("Positive CJK controls:", json.dumps(cjk_controls, ensure_ascii=False), flush=True)
 

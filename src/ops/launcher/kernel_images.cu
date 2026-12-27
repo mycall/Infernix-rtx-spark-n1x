@@ -28,9 +28,16 @@ constexpr std::uint64_t kImageBytes = 1500ULL << 20;
 
 } // namespace
 
+#ifdef _WIN32
+void load_linear_image();
+#endif
+
 void load_kernel_images() {
     load_kernel_images_kernel<<<1, 1>>>();
     CUDA_CHECK(cudaGetLastError());
+#ifdef _WIN32
+    load_linear_image();
+#endif
     CUDA_CHECK(cudaDeviceSynchronize());
     g_loaded.store(true, std::memory_order_relaxed);
 }
