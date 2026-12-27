@@ -34,6 +34,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <stop_token>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -181,6 +182,8 @@ public:
                 return;
             }
             worker_loop();
+            // Notify outside both worker locks, after outstanding requests have answers.
+            if (has_failed()) { failure_signal_.request_stop(); }
         });
         try {
             started.get();
@@ -473,6 +476,10 @@ public:
     // failed_ also ends an orderly stop; execution_failed_ only an execution failure.
     [[nodiscard]] bool has_failed() const noexcept {
         return execution_failed_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] std::stop_token failure_token() const noexcept {
+        return failure_signal_.get_token();
     }
 
     void reset_memory_peaks() noexcept {
@@ -3345,6 +3352,7 @@ private:
     bool maintenance_requested_ = false; // guarded by queue_mutex_
     std::atomic<bool> failed_{false};
     std::atomic<bool> execution_failed_{false}; // guarded by queue_mutex_
+    std::stop_source failure_signal_;
 
     // Next-turn prefill: the idle-time pass over a finished turn's history (hybrid-prefix-cache-spec
     // §7.9). Unrelated to the idle-wide-prefill fast path.

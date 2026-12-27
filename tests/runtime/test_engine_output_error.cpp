@@ -22,6 +22,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -637,6 +638,45 @@ RunOutcome run_request(TestCore& core, std::string tag) {
     }
 }
 
+int test_worker_failure_notification(DeviceContext& device) {
+    int failures = 0;
+    for (bool fatal : {false, true}) {
+        ScenarioBehavior behavior;
+        behavior.on_before_prefill_complete = [](std::string_view) {
+            throw std::runtime_error("fatal prefill");
+        };
+        MockInstance instance;
+        instance.program = std::make_unique<MockProgram>(std::move(behavior));
+        EngineOptions opts;
+        opts.max_context = 256;
+        opts.max_concurrency = 1;
+        std::stop_token signal;
+        {
+            TestCore core(instance, device, opts);
+            signal = core.failure_token();
+            std::promise<void> notified;
+            std::stop_callback callback(signal, [&] { notified.set_value(); });
+            if (fatal) {
+                bool answered = false;
+                try {
+                    (void)run_request(core, "fatal");
+                } catch (const std::runtime_error& error) {
+                    answered = std::string_view(error.what()) == "fatal prefill";
+                }
+                failures += check(answered, "fatal prefill did not reach the caller");
+                failures += check(notified.get_future().wait_for(std::chrono::seconds(5)) ==
+                                      std::future_status::ready && core.has_failed(),
+                                  "worker failure did not signal the subscriber");
+            } else {
+                core.stop();
+            }
+        }
+        failures += check(signal.stop_requested() == fatal,
+                          "failure signal after destruction disagreed with worker exit");
+    }
+    return failures;
+}
+
 int test_terminal_commit_error_preserves_sibling(DeviceContext& device) {
     int failures = 0;
     std::atomic<bool> bad_in_prefill{false};
@@ -982,6 +1022,7 @@ int main() {
     }
     DeviceContext device(0);
     int failures = 0;
+    failures += test_worker_failure_notification(device);
     failures += test_terminal_commit_error_preserves_sibling(device);
     failures += test_non_terminal_commit_error_preserves_sibling(device);
     failures += test_deferred_first_output_error_preserves_sibling(device);

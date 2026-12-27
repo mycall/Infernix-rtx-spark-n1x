@@ -1,5 +1,9 @@
 #include "serve/http_server.h"
 
+#ifdef _WIN32
+#include "core/power_throttling.h"
+#endif
+
 #include <nlohmann/json.hpp>
 #include <spdlog/logger.h>
 #include <spdlog/sinks/null_sink.h>
@@ -7,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -58,7 +63,8 @@ public:
     infernix::RuntimeStats runtime_stats() const override { return {}; }
     void reset_execution_maxima() noexcept override {}
     bool is_available() const override { return true; }
-    bool has_failed() const override { return false; }
+    std::stop_token failure_token() const override { return failure_.get_token(); }
+    void fail() { failure_.request_stop(); }
     infernix::ModelSamplingDefaults sampling_defaults() const override { return {}; }
     std::vector<infernix::TokenId> tokenize_text(std::string_view) const override { return {}; }
 
@@ -93,6 +99,7 @@ private:
     }
 
     infernix::EngineOptions engine_options_;
+    std::stop_source failure_;
     mutable std::mutex mutex_;
     Stage stage_ = Stage::Prepare;
     std::optional<ApiError> error_;
@@ -247,9 +254,46 @@ int free_loopback_port() {
     return port;
 }
 
+#ifdef _WIN32
+// Use a non-default starting priority to catch a hardcoded reset to Normal.
+int test_idle_priority() {
+    const auto process = GetCurrentProcess();
+    const auto original = GetPriorityClass(process);
+    if (!original || !SetPriorityClass(process, BELOW_NORMAL_PRIORITY_CLASS)) {
+        return check(false, "could not set up the Windows priority test");
+    }
+    const auto policy = [process](DWORD priority, bool eco) {
+        PROCESS_POWER_THROTTLING_STATE state{};
+        state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        constexpr auto speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        return GetPriorityClass(process) == priority &&
+               GetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state)) &&
+               (state.ControlMask & speed) && ((state.StateMask & speed) != 0) == eco;
+    };
+    int failures = 0;
+    {
+        infernix::ProcessEfficiencyMode mode;
+        mode.enter();
+        mode.enter();
+        failures += check(policy(IDLE_PRIORITY_CLASS, true), "idle process policy was incomplete");
+        mode.restore();
+        failures += check(policy(BELOW_NORMAL_PRIORITY_CLASS, false), "wake lost original priority");
+        mode.enter();
+        failures += check(policy(IDLE_PRIORITY_CLASS, true), "second idle transition failed");
+    }
+    failures += check(policy(BELOW_NORMAL_PRIORITY_CLASS, false), "idle shutdown left process throttled");
+    failures += check(SetPriorityClass(process, original) != FALSE, "could not reset test priority");
+    return failures;
+}
+#endif
+
 } // namespace
 
 int main() try {
+    int failures = 0;
+#ifdef _WIN32
+    failures += test_idle_priority();
+#endif
     RefusingBackend backend;
     ServeOptions options;
     options.host                  = "127.0.0.1";
@@ -258,7 +302,7 @@ int main() try {
     options.log_stats_panel       = false;
     auto logger = std::make_shared<spdlog::logger>("http-stream-refusals",
                                                    std::make_shared<spdlog::sinks::null_sink_mt>());
-    HttpServer server(options, std::move(logger));
+    HttpServer server(options, logger);
     if (options.port <= 0 || !server.bind()) {
         std::cerr << "FAIL: the test server could not bind a loopback port\n";
         return 1;
@@ -269,12 +313,78 @@ int main() try {
     client.set_connection_timeout(kTimeout);
     client.set_read_timeout(kTimeout);
 
-    int failures = 0;
     failures += test_admission_refusals(backend, client);
     failures += test_context_overflow(backend, client);
 
     server.stop();
     listener.join();
+    backend.fail();
+    failures += check(!server.engine_failed(), "orderly stop retained a failure subscription");
+
+    {
+        RefusingBackend guarded;
+        auto secured = options;
+        secured.port = free_loopback_port();
+        secured.api_key = "test-key";
+        secured.enable_cors = true;
+        secured.max_request_bytes = 64;
+        HttpServer endpoint(secured, logger);
+        if (secured.port <= 0 || !endpoint.bind()) { return 1; }
+        endpoint.attach(guarded);
+        std::thread serving([&] { (void)endpoint.listen(); });
+        httplib::Client api("127.0.0.1", secured.port);
+        api.set_keep_alive(true);
+        const auto head = api.Head("/health");
+        failures += check(head && head->status == 200 && head->body.empty() &&
+                              head->get_header_value("Content-Length") == "15",
+                          "HEAD health lost the GET length or sent a body");
+        const auto cors = api.Options("/v1/messages");
+        failures += check(cors && cors->status == 204 &&
+                              cors->get_header_value("Access-Control-Allow-Origin") == "*",
+                          "unauthenticated preflight failed");
+        const auto unauthorized = api.Post("/v1/messages", "{}", "application/json");
+        failures += check(unauthorized && unauthorized->status == 401 &&
+                              unauthorized->has_header("request-id"),
+                          "Anthropic authentication failure lost the request ID");
+        const httplib::Headers auth{{"Authorization", "Bearer test-key"}};
+        const auto metrics = api.Get("/metrics?format=json", auth);
+        failures += check(metrics && metrics->status == 200 &&
+                              Json::parse(metrics->body, nullptr, false).is_object() &&
+                              metrics->get_header_value("Cache-Control") == "no-store",
+                          "authenticated metrics query did not return uncached JSON");
+        const auto large = api.Post("/v1/chat/completions", {{"x-api-key", "test-key"}},
+                                    std::string(65, 'x'), "application/json");
+        failures += check(large && large->status == 413 && large->has_header("x-request-id") &&
+                              Json::parse(large->body, nullptr, false).contains("error"),
+                          "oversize body did not return a structured refusal");
+        endpoint.stop();
+        serving.join();
+    }
+
+    for (bool already_failed : {false, true}) {
+        RefusingBackend failing;
+        options.port = free_loopback_port();
+        HttpServer endpoint(options, logger);
+        if (options.port <= 0 || !endpoint.bind()) { return 1; }
+        endpoint.attach(failing);
+        if (already_failed) { failing.fail(); }
+        auto listening = std::async(std::launch::async, [&] { return endpoint.listen(); });
+        httplib::Client reuse("127.0.0.1", options.port);
+        if (!already_failed) {
+            reuse.set_keep_alive(true);
+            for (int i = 0; i < 2; ++i) {
+                const auto response = reuse.Get("/health");
+                failures += check(response && response->status == 200, "keep-alive health failed");
+            }
+            failing.fail();
+        }
+        if (listening.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+            failures += check(false, "failed engine left an idle listener running");
+            endpoint.stop();
+        }
+        failures += check(listening.get() && endpoint.engine_failed(),
+                          "engine failure was reported as an ordinary listen error");
+    }
     if (failures == 0) { std::cout << "http stream refusal tests passed\n"; }
     return failures == 0 ? 0 : 1;
 } catch (const std::exception& error) {

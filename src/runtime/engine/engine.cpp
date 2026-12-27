@@ -1022,6 +1022,18 @@ bool Engine::has_failed() const {
         impl_->core);
 }
 
+std::stop_token Engine::failure_token() const {
+    if (impl_ == nullptr) { return {}; }
+    return std::visit(
+        [](const auto& core) -> std::stop_token {
+            if constexpr (requires { core->failure_token(); }) {
+                if (core) { return core->failure_token(); }
+            }
+            return {};
+        },
+        impl_->core);
+}
+
 void Engine::reset_memory_peaks() noexcept {
     if (impl_ == nullptr) { return; }
     std::visit(

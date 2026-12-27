@@ -5,6 +5,7 @@
 #include <chrono>
 #include <memory>
 #include <span>
+#include <stop_token>
 #include <string_view>
 #include <vector>
 
@@ -172,6 +173,10 @@ public:
     // True once an execution failure has ended every request: the Engine refuses new work until
     // the process starts a new one. An orderly stop() is not a failure.
     [[nodiscard]] bool has_failed() const;
+    // Signalled once the generation worker has failed all requests and released its
+    // locks. Callbacks run synchronously and must not wait for or destroy the Engine.
+    // Never signalled for orderly shutdown, recoverable errors or causal scoring.
+    [[nodiscard]] std::stop_token failure_token() const;
 
     void reset_memory_peaks() noexcept;
     // Restarts RuntimeStats::execution's maxima (counts and totals keep running), so they describe

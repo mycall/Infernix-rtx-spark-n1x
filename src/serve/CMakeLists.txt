@@ -33,6 +33,10 @@ add_library(infernix_serve STATIC
   stop_control.cpp
 )
 infernix_internal_includes(infernix_serve)
+if(WIN32)
+  target_sources(infernix_serve PRIVATE http_sys.cpp)
+  target_link_libraries(infernix_serve PRIVATE httpapi)
+endif()
 target_link_libraries(infernix_serve
   PUBLIC infernix_engine Threads::Threads infernix::json infernix::httplib
   PRIVATE infernix_product_config infernix_media_acquire infernix_product_logging infernix_grammar infernix_text infernix_cuda_runtime)

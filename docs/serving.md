@@ -56,6 +56,44 @@ selected for this process.
 Build the server and set PATH as shown in the [native Windows build guide](../README.md#native-windows-arm64-build-on-n1x).
 Run one launcher at a time from the repository root in PowerShell 7.
 
+Both launchers run the native C++ server. The default Windows address
+(`127.0.0.1`) uses HTTP.sys. Workers wait on an I/O completion port for incoming
+requests. Idle keep-alive connections stay in Windows without occupying a worker.
+
+After three minutes without an active POST, the listener requests the two CPU
+settings used by [Windows Efficiency Mode](https://devblogs.microsoft.com/performance-diagnostics/reduce-process-interference-with-task-manager-efficiency-mode/).
+It enables EcoQoS and lowers the process priority class to Idle (Low in Task
+Manager). The model, KV storage, prefix cache and CUDA graphs stay resident.
+The GPU can enter its own lower power states sooner. There is no automatic
+unload or repeated warmup.
+
+Health checks, metrics and other GETs leave standby alone. A matching,
+authorized POST restores the previous priority and disables EcoQoS before
+the server reads the body. The idle countdown restarts when the last such
+request finishes, including streaming or cancellation. Shutdown also restores
+the active settings. An existing Idle or Real-time priority class is left
+alone. If Windows refuses either change, the server reports the error and
+keeps serving.
+
+HTTP.sys registers the loopback URL for the selected port. Windows can report
+System (PID 4) as the listener. Stop the launcher with Ctrl+C. If URL registration
+fails, startup reports the Windows error code before loading the model. The server
+does not change system URL reservations or registry settings. The kernel queue
+length is the sum of the concurrency and pending request limits. Windows can
+reject excess requests before the Engine sees them.
+
+Windows applies its own [connection timeouts](https://learn.microsoft.com/en-us/windows/win32/api/http/ns-http-http_timeout_limit_info)
+and header limits. A large combined request line and header block can receive an
+HTTP 400 from Windows before application authentication, JSON errors, request
+IDs or logging. Reduce large cookies and session headers if this happens.
+Application body limits still apply. Streaming sends each event as it becomes
+available. The server does not enable kernel response caching.
+
+Other Windows bind addresses use the socket transport. Incoming data wakes the
+socket wait immediately. Idle stop checks run at intervals of up to 100 ms and
+the keep-alive timeout remains five seconds. See the
+[N1X idle and latency measurements](../bench/n1x/20261227-idle.md).
+
 | Model | Launcher | Default drafter |
 | --- | --- | --- |
 | Qwen4-35B-A3B FastQ-RHT16 | [run_qwen4_35b.ps1](../tools/run_qwen4_35b.ps1) | DFlash2 companion |
@@ -192,8 +230,9 @@ Anthropic SDKs append `/v1/messages` to their base URL, so their base URL is
 OpenAI-style base URL requests `/v1/v1/...`; every path above except `/health` also answers under
 that doubled prefix, with the same behavior, errors, and request IDs.
 
-`GET /health` returns HTTP 200 with `{"status":"ok"}` while the Engine can accept work. After an
-Engine-wide failure it returns HTTP 503 with `{"status":"unavailable"}`. Temporary queue
+`GET /health` returns HTTP 200 with `{"status":"ok"}` while the Engine can accept work. A request
+that reaches an unavailable Engine before the listener closes gets HTTP 503 with
+`{"status":"unavailable"}`. Temporary queue
 saturation does not make the Engine unavailable. The endpoint remains unauthenticated.
 
 How failures end:
@@ -202,9 +241,10 @@ How failures end:
   that unit involved, logs `worker out of memory: ... - recovering` or `worker recovering from a
   failed request`, and the Engine carries on with its queue.
 - A failure after eight such recoveries in a row, with no successful unit between them, fails every
-  queued and running request and stops the Engine: `/health` then answers 503 and every request
-  fails until the server is restarted. Any other exception on the worker (`worker crash: ...`)
-  ends the Engine the same way.
+  queued and running request and stops the Engine. Any other exception on the worker
+  (`worker crash: ...`) ends the Engine the same way. Once the worker finishes failure
+  cleanup it signals the listener to close. The native server exits with status 2
+  so a supervisor can restart it.
 - A CUDA error other than out of memory (an illegal address, a lost device) cannot be recovered
   in-process: the server prints `CUDA_CHECK(...) failed` with the error and exits, without final
   request-log records for the requests in flight.
@@ -1545,8 +1585,9 @@ values matter.
 
 `GET /metrics` serves Prometheus text format 0.0.4 on the same port. It follows the server's
 API-key authentication and works independently of `--request-log-jsonl` and
-`--log-stats-interval-ms`. Engine failure leaves the endpoint readable with
-`infernix_engine_ready 0`. Counters start after startup warmup and reset when the server restarts.
+`--log-stats-interval-ms`. A scrape during failure cleanup can report
+`infernix_engine_ready 0` before the listener closes. Counters start after startup warmup
+and reset when the server restarts.
 
 ```bash
 curl http://127.0.0.1:8080/metrics

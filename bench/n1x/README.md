@@ -5,6 +5,8 @@ and [native serving](../../docs/serving.md#native-windows-arm64-serving-on-n1x).
 `main` mirrors the GB10 upstream. The paused `n1x-wslc` branch preserves the
 [WSLC setup](#hc4-w4dense-with-dflash2-on-n1x-under-wslc) and its history.
 
+- [Windows loopback serving, idle CPU and GPU measurements, and chat latency](20261227-idle.md)
+
 ## Refreshing from upstream
 
 ```powershell

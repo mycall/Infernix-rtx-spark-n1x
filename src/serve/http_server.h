@@ -16,7 +16,6 @@
 
 #include <atomic>
 #include <condition_variable>
-#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <memory>
@@ -26,11 +25,13 @@
 
 namespace infernix::serve {
 
+#ifdef _WIN32
+class HttpSysServer;
+#endif
+
 // infernix-serve's exit status after an Engine-wide failure stopped it, so a launcher can restart
 // it; startup and other failures exit with 1.
 inline constexpr int kEngineFailureExitStatus = 2;
-// How often a listening server checks the Engine for such a failure.
-inline constexpr std::chrono::milliseconds kEngineWatchInterval{250};
 
 void write_openai_error(httplib::Response& response, const ApiError& error);
 void write_anthropic_error(httplib::Response& response, const ApiError& error,
@@ -59,9 +60,10 @@ public:
     // the options and supported by the terminal, and may be null.
     HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> logger,
                std::shared_ptr<product::TerminalPanel> panel = nullptr);
+    ~HttpServer();
 
     // Reserves the configured address before model loading. The service is attached only after its
-    // Engine is ready, then listen() enters the blocking accept loop on the already-bound socket.
+    // Engine is ready, then listen() starts dispatching requests on the bound endpoint.
     bool bind();
     void attach(GenerationBackend& service);
     // Returns once stop() or an Engine-wide failure (engine_failed()) ends the accept loop.
@@ -69,7 +71,7 @@ public:
     // Whether listen() returned because the Engine failed: it then answers nothing but errors
     // until the process restarts, so the server stops instead of keeping a dead endpoint up.
     [[nodiscard]] bool engine_failed() const noexcept { return engine_failed_.load(); }
-    // Closes the listening socket and stops the attached service's Engine, whose queued and
+    // Stops the listener and the attached service's Engine, whose queued and
     // running requests then fail, so listen() returns within about one unit of Engine work.
     // Does not block; callable from any thread.
     void stop();
@@ -103,7 +105,8 @@ private:
 
     [[nodiscard]] std::shared_ptr<RequestLifecycle> begin_request(RequestLogContext context);
 
-    void register_routes();
+    template <class Routes> void register_routes(Routes& routes);
+    void stop_listener() noexcept;
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
     void handle_messages(const httplib::Request& req, httplib::Response& res);
     void handle_count_tokens(const httplib::Request& req, httplib::Response& res);
@@ -130,8 +133,6 @@ private:
     [[nodiscard]] std::string metrics_json_body() const;
     void run_stats_reporter();
     void stop_stats_reporter();
-    void run_engine_watch();
-    void stop_engine_watch();
 
     GenerationBackend* service_ = nullptr;
     ServeOptions options_;
@@ -151,15 +152,14 @@ private:
     RequestHistory metrics_json_history_;
     std::unique_ptr<ConsoleStatsPanel> console_stats_;
     httplib::Server server_;
+#ifdef _WIN32
+    std::unique_ptr<HttpSysServer> http_sys_;
+#endif
     std::atomic<std::uint64_t> request_seq_{0};
     std::mutex stats_mutex_;
     std::condition_variable stats_cv_;
     std::thread stats_thread_;
     bool stats_stopping_ = false;
-    std::mutex watch_mutex_;
-    std::condition_variable watch_cv_;
-    std::thread watch_thread_;
-    bool watch_stopping_ = false;
     std::atomic<bool> engine_failed_{false};
 };
 

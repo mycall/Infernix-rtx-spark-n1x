@@ -73,5 +73,12 @@ if(INFERNIX_BUILD_PRODUCT_SUPPORT)
   add_library(infernix::httplib INTERFACE IMPORTED GLOBAL)
   target_include_directories(infernix::httplib INTERFACE
     ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+  if(WIN32)
+    # Winsock wakes on readiness. These timeouts bound idle stop checks, not
+    # request latency. Keep the inline httplib definitions identical for all users.
+    target_compile_definitions(infernix::httplib INTERFACE
+      CPPHTTPLIB_IDLE_INTERVAL_USECOND=100000
+      CPPHTTPLIB_KEEPALIVE_TIMEOUT_CHECK_INTERVAL_USECOND=100000)
+  endif()
   add_subdirectory(third_party/spdlog)
 endif()

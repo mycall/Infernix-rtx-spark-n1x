@@ -163,7 +163,7 @@ public:
     virtual void reset_execution_maxima() noexcept = 0;
     [[nodiscard]] virtual bool is_available() const = 0;
     // An Engine-wide execution failure, as opposed to an orderly stop.
-    [[nodiscard]] virtual bool has_failed() const = 0;
+    [[nodiscard]] virtual std::stop_token failure_token() const = 0;
     [[nodiscard]] virtual infernix::ModelSamplingDefaults sampling_defaults() const = 0;
     // Artifact-tokenizer encoding of raw text, with no template or special token added.
     [[nodiscard]] virtual std::vector<infernix::TokenId>
@@ -235,7 +235,7 @@ public:
 
     [[nodiscard]] bool is_available() const override { return engine_->is_available(); }
 
-    [[nodiscard]] bool has_failed() const override { return engine_->has_failed(); }
+    [[nodiscard]] std::stop_token failure_token() const override { return engine_->failure_token(); }
 
     [[nodiscard]] infernix::MediaCacheSummary media_cache_summary() const {
         return engine_->media_cache_summary();

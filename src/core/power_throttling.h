@@ -18,4 +18,23 @@ namespace infernix {
 // throttled: a background window measured 66 -> 4 tok/s on a hybrid CPU (Basalt #93).
 std::optional<unsigned long> exempt_process_from_power_throttling() noexcept;
 
+#ifdef _WIN32
+// One owner per serving process. Serialize transitions with request admission.
+// Remember each successful change separately so a partial failure is reversible.
+class ProcessEfficiencyMode {
+public:
+    ProcessEfficiencyMode() = default;
+    ~ProcessEfficiencyMode() { restore(); }
+    ProcessEfficiencyMode(const ProcessEfficiencyMode&) = delete;
+    ProcessEfficiencyMode& operator=(const ProcessEfficiencyMode&) = delete;
+
+    void enter() noexcept;
+    void restore() noexcept;
+
+private:
+    unsigned long previous_priority_ = 0;
+    bool eco_ = false;
+};
+#endif
+
 } // namespace infernix

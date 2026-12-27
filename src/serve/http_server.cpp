@@ -4,6 +4,9 @@
 #include "product/speculative_options.h"
 #include "serve/anthropic_messages.h"
 #include "serve/http_transport.h"
+#ifdef _WIN32
+#include "serve/http_sys.h"
+#endif
 #include "serve/openai_common.h"
 #include "serve/request_log.h"
 
@@ -221,14 +224,24 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
     const std::size_t max_workers =
         std::max<std::size_t>(4, std::min<std::size_t>(hw_threads > 0 ? hw_threads : 20, 24));
     const std::size_t worker_count = std::min<std::size_t>(queued_requests + 1, max_workers);
-    server_.new_task_queue         = [queued_requests, worker_count] {
+#ifdef _WIN32
+    if (options_.host == "127.0.0.1") {
+        http_sys_ = std::make_unique<HttpSysServer>(worker_count, queued_requests,
+                                                    options_.max_request_bytes);
+        register_routes(*http_sys_);
+        return;
+    }
+#endif
+    server_.new_task_queue = [queued_requests, worker_count] {
         return new httplib::ThreadPool(worker_count, worker_count, queued_requests);
     };
     server_.set_socket_options(configure_http_server_socket);
     server_.set_tcp_nodelay(true);
     server_.set_payload_max_length(options_.max_request_bytes);
-    register_routes();
+    register_routes(server_);
 }
+
+HttpServer::~HttpServer() = default;
 
 HttpServer::RequestLifecycle::RequestLifecycle(HttpServer& owner, RequestLogContext context)
     : owner_(&owner), context_(std::move(context)) {
@@ -443,12 +456,13 @@ void HttpServer::stop_stats_reporter() {
     stats_thread_.join();
 }
 
-void HttpServer::register_routes() {
-    server_.set_error_handler([this](const httplib::Request& request, httplib::Response& response) {
+template <class Routes>
+void HttpServer::register_routes(Routes& routes) {
+    routes.set_error_handler([this](const httplib::Request& request, httplib::Response& response) {
         return handle_unrendered_http_error(options_, request, response);
     });
     if (options_.enable_cors) {
-        server_.set_default_headers(
+        routes.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
              {"Access-Control-Expose-Headers", "x-request-id, request-id"},
              {"Access-Control-Allow-Headers",
@@ -457,11 +471,11 @@ void HttpServer::register_routes() {
              {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"}});
         // CORS preflight: browsers send OPTIONS with no credentials before the real
         // request; answer it without auth so the actual GET/POST can carry the key.
-        server_.Options(R"(.*)",
+        routes.Options(R"(.*)",
                         [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
     }
 
-    server_.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
+    routes.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         ensure_http_request_id(req, res);
         if (options_.api_key.empty() || req.path == "/health" || req.method == "OPTIONS") {
             return httplib::Server::HandlerResponse::Unhandled;
@@ -489,7 +503,7 @@ void HttpServer::register_routes() {
         return httplib::Server::HandlerResponse::Unhandled;
     });
 
-    server_.set_exception_handler(
+    routes.set_exception_handler(
         [this](const httplib::Request& req, httplib::Response& res, std::exception_ptr ep) {
             ensure_http_request_id(req, res);
             try {
@@ -536,17 +550,17 @@ void HttpServer::register_routes() {
             }
         });
 
-    server_.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
+    routes.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
         const bool available = service_ != nullptr && service_->is_available();
         res.status           = available ? 200 : 503;
         res.set_content(nlohmann::json{{"status", available ? "ok" : "unavailable"}}.dump(),
                         "application/json");
     });
-    server_.Get(api_route_pattern("/models"),
+    routes.Get(api_route_pattern("/models"),
                 [this](const httplib::Request& req, httplib::Response& res) {
                     handle_models(req, res);
                 });
-    server_.Get("/metrics", [this](const httplib::Request& req, httplib::Response& res) {
+    routes.Get("/metrics", [this](const httplib::Request& req, httplib::Response& res) {
         const MetricsFormat format =
             select_metrics_format(req.get_param_value("format"), req.get_header_value("Accept"));
         res.set_header("Cache-Control", "no-store");
@@ -564,53 +578,53 @@ void HttpServer::register_routes() {
         res.set_content(metrics_.render(service_->runtime_stats(), service_->is_available()),
                         "text/plain; version=0.0.4; charset=utf-8");
     });
-    server_.Get(api_route_pattern(R"(/models/(.+))"),
+    routes.Get(api_route_pattern(R"(/models/(.+))"),
                 [this](const httplib::Request& req, httplib::Response& res) {
                     handle_model(req, res);
                 });
-    server_.Post(api_route_pattern("/chat/completions"),
+    routes.Post(api_route_pattern("/chat/completions"),
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_chat_completions(req, res);
                  });
-    server_.Post(api_route_pattern("/responses"),
+    routes.Post(api_route_pattern("/responses"),
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_responses(req, res);
                  });
-    server_.Post(api_route_pattern("/responses/input_tokens"),
+    routes.Post(api_route_pattern("/responses/input_tokens"),
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_response_input_tokens(req, res);
                  });
-    server_.Post(api_route_pattern("/responses/compact"),
+    routes.Post(api_route_pattern("/responses/compact"),
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_response_compact(req, res);
                  });
-    server_.Post(api_route_pattern(R"(/responses/([^/]+)/cancel)"),
+    routes.Post(api_route_pattern(R"(/responses/([^/]+)/cancel)"),
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_response_cancel(req, res);
                  });
-    server_.Get(api_route_pattern(R"(/responses/([^/]+)/input_items)"),
+    routes.Get(api_route_pattern(R"(/responses/([^/]+)/input_items)"),
                 [this](const httplib::Request& req, httplib::Response& res) {
                     handle_response_input_items(req, res);
                 });
-    server_.Get(api_route_pattern(R"(/responses/([^/]+))"),
+    routes.Get(api_route_pattern(R"(/responses/([^/]+))"),
                 [this](const httplib::Request& req, httplib::Response& res) {
                     handle_response_get(req, res);
                 });
-    server_.Delete(api_route_pattern(R"(/responses/([^/]+))"),
+    routes.Delete(api_route_pattern(R"(/responses/([^/]+))"),
                    [this](const httplib::Request& req, httplib::Response& res) {
                        handle_response_delete(req, res);
                    });
-    server_.Post(api_route_pattern("/messages/count_tokens"),
+    routes.Post(api_route_pattern("/messages/count_tokens"),
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_count_tokens(req, res);
                  });
-    server_.Post(api_route_pattern("/messages"),
+    routes.Post(api_route_pattern("/messages"),
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_messages(req, res);
                  });
     // /v1/systemone is TypeSafe Jev's name for the same request, so a Jev client needs only a URL.
     for (const char* endpoint : {"/decide", "/systemone"}) {
-        server_.Post(api_route_pattern(endpoint),
+        routes.Post(api_route_pattern(endpoint),
                      [this](const httplib::Request& req, httplib::Response& res) {
                          handle_decide(req, res);
                      });
@@ -639,7 +653,12 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
                     "application/json");
 }
 
-bool HttpServer::bind() { return server_.bind_to_port(options_.host, options_.port); }
+bool HttpServer::bind() {
+#ifdef _WIN32
+    if (http_sys_) { return http_sys_->bind(options_.port); }
+#endif
+    return server_.bind_to_port(options_.host, options_.port);
+}
 
 void HttpServer::attach(GenerationBackend& service) {
     if (service_ != nullptr) {
@@ -674,51 +693,38 @@ bool HttpServer::listen() {
         stats_stopping_ = false;
         stats_thread_   = std::thread([this] { run_stats_reporter(); });
     }
-    watch_stopping_ = false;
-    watch_thread_   = std::thread([this] { run_engine_watch(); });
     try {
-        const bool result = server_.listen_after_bind();
-        stop_engine_watch();
+        bool result;
+        {
+            // Registration also catches a failure between attach and listen.
+            // Unregister and wait for any running callback before returning.
+            std::stop_callback on_failure(service_->failure_token(), [this]() noexcept {
+                engine_failed_.store(true);
+                stop_listener();
+            });
+#ifdef _WIN32
+            result = http_sys_ ? http_sys_->listen() : server_.listen_after_bind();
+#else
+            result = server_.listen_after_bind();
+#endif
+        }
         stop_stats_reporter();
-        // A stop for an Engine failure is not a listen failure.
         return result || engine_failed_.load();
     } catch (...) {
-        stop_engine_watch();
         stop_stats_reporter();
         throw;
     }
 }
 
-void HttpServer::run_engine_watch() {
-    for (;;) {
-        {
-            std::unique_lock lock(watch_mutex_);
-            if (watch_cv_.wait_for(lock, kEngineWatchInterval, [this] { return watch_stopping_; })) {
-                return;
-            }
-        }
-        // The failed Engine has already answered every request with an error; nothing more can
-        // be served, so the accept loop ends and the process exits for a launcher to restart.
-        if (service_->has_failed()) {
-            engine_failed_.store(true);
-            server_.stop();
-            return;
-        }
-    }
-}
-
-void HttpServer::stop_engine_watch() {
-    if (!watch_thread_.joinable()) { return; }
-    {
-        std::lock_guard lock(watch_mutex_);
-        watch_stopping_ = true;
-    }
-    watch_cv_.notify_one();
-    watch_thread_.join();
+void HttpServer::stop_listener() noexcept {
+#ifdef _WIN32
+    if (http_sys_) { return http_sys_->stop(); }
+#endif
+    server_.stop();
 }
 
 void HttpServer::stop() {
-    server_.stop();
+    stop_listener();
     if (service_ != nullptr) { service_->stop(); }
 }
 

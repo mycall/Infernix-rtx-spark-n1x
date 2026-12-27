@@ -155,7 +155,7 @@ int main() {
             infernix::RuntimeStats runtime_stats() const override { return {}; }
             void reset_execution_maxima() noexcept override {}
             bool is_available() const override { return true; }
-            bool has_failed() const override { return false; }
+            std::stop_token failure_token() const override { return {}; }
             infernix::ModelSamplingDefaults sampling_defaults() const override { return {}; }
             std::vector<infernix::TokenId> tokenize_text(std::string_view) const override { return {}; }
 

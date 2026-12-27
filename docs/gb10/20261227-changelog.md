@@ -68,3 +68,32 @@ GPU offload optional. Preserve thread placement for the heterogeneous 20-core
 Grace ARMv9.2 CPU on GB10 and the native Windows ARM64 toolchain on N1X.
 Bandwidth-bound decode rewards amortizing weight reads across tokens, so
 verify batch and speculative depth settings on the target GPU.
+
+## Native idle and latency follow-up
+
+Before this follow-up entry, the working tree changed 18 files (+1096 / −97)
+from merge HEAD `367dcb87b` and 204 files (+9452 / −874) from the refreshed
+`origin/main` at `cdb0b6a2b`, including new source and report files. The
+hardware and merge guidance above still applies. No kernel, quantization,
+model, converter or integrated toolkit changes belong to this follow-up.
+
+- M `src/core/power_throttling.{cpp,h}` manage EcoQoS and Idle priority
+  independently. Restore the original priority and execution speed exemption
+  on wake or shutdown. Keep model resources resident across the native
+  listener's three-minute idle transition.
+- M `include/infernix/engine.h` and `src/runtime/engine/{engine.cpp,engine_core.h}`
+  publish terminal worker failure after releasing worker locks. Preserve the
+  distinction between fatal failure, recoverable errors and normal shutdown.
+- A `src/serve/http_sys.{cpp,h}`. M `src/serve/{CMakeLists.txt,generation_service.h,http_server.cpp,http_server.h}`
+  and `cmake/Dependencies.cmake`. Route Windows IPv4 loopback requests through
+  HTTP.sys completion ports, keep other addresses on sockets, and replace the
+  polling watchdog with a scoped subscription. Extend the idle deadline
+  without waking the listener on each POST. Skip disconnect waits for
+  health checks and metrics. Merge upstream handler changes
+  into the shared routes and check both transports.
+- M `tests/runtime/test_engine_output_error.cpp`, `tests/test_http_stream_refusals.cpp`
+  and `tests/test_reasoning_store.cpp` cover failure notification, priority
+  restoration, shutdown and HTTP behavior. The 12 focused ARM64 CTests passed.
+- M `docs/serving.md` and `bench/n1x/README.md`. A
+  [N1X benchmark report](../../bench/n1x/20261227-idle.md) records CPU, GPU, latency,
+  the Windows header limit and the cost of reloading Qwen4.
