@@ -407,7 +407,7 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
         Tensor previous = residual;
         previous.data = static_cast<std::byte*>(anchor.data) + walk_.residual_bytes;
         Tensor first_exit;
-        if (c_.loop_cd) {
+        if (c_.needs_first_exit()) {
             first_exit = residual;
             first_exit.data = static_cast<std::byte*>(previous.data) + walk_.residual_bytes;
         }

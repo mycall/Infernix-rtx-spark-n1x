@@ -103,8 +103,8 @@ private:
 
 // The released A3B overlay has no active projection LoRAs. Its only operands
 // are the workspace entry and the four trained sparse-attention mixers.
-LoopWeights bind_loop(Bindings& bindings) {
-    constexpr std::uint64_t width = 4 * 2048, rank = 128, slots = 7;
+LoopWeights bind_loop(Bindings& bindings, std::uint64_t slots) {
+    constexpr std::uint64_t width = 4 * 2048, rank = 128;
     auto parameter = [&](const std::string& name, Shape shape) {
         return bindings.direct(name, std::move(shape), QType::FP32);
     };
@@ -134,14 +134,16 @@ void configure_loop(const artifact::Directory& directory, TextConfig& text, cons
     const auto& config = directory.component("loop").config;
     constexpr auto step40 = "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f";
     constexpr auto v22    = "c1c81ce74de1d82389cdc172cbd4ff01404f2877853b45532389dcbdbb0f54cc";
-    const auto matches = [&](const char* digest) {
+    constexpr auto rapid = "98d3d91d09a6b299be86755f19b9bbc235473a87616a78cc8c0eaa22b258b240";
+    const auto matches = [&](const char* digest, int slots = 7) {
         return config == Json{{"architectures", {"Qwen4ExpLoopAdapter"}}, {"core_layers", {12, 28}},
-                              {"passes", 3}, {"gate_slots", 7}, {"trained_passes", 3},
+                              {"passes", 3}, {"gate_slots", slots}, {"trained_passes", 3},
                               {"entry_rank", 128}, {"mixer_rank", 128}, {"mixer_layers", {15, 19, 23, 27}},
                               {"hc_count", 4}, {"hidden_size", 2048}, {"delta_scale", "rms_match"},
                               {"checkpoint_sha256", digest}};
     };
-    if (!matches(step40) && !matches(v22)) {
+    text.loop_adaptive = matches(rapid, 2);
+    if (!matches(step40) && !matches(v22) && !text.loop_adaptive) {
         throw ArtifactError("unsupported Qwen4 loop adapter configuration or checkpoint");
     }
     if (text.hidden_size != 2048 || text.hc.streams != 4 || text.num_hidden_layers != 40 || text.ple.layer >= 12) {
@@ -153,6 +155,9 @@ void configure_loop(const artifact::Directory& directory, TextConfig& text, cons
         }
     }
     text.loop_passes = options.loop_passes.value_or(3);
+    if (text.loop_adaptive && text.loop_passes != 3) {
+        throw ArtifactError("Rapid-MLX adaptive exit requires three scheduled passes");
+    }
     if (options.loop_cd && (!matches(v22) || text.loop_passes != 3)) {
         throw ArtifactError("--loop-cd requires the v2.2 adapter with three passes");
     }
@@ -983,7 +988,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         artifact::Binder loop_binder(*out->loop_reader);
         out->loop_first = out->pending.size();
         Bindings loop(loop_binder, out->loop_first);
-        LoopWeights weights = bind_loop(loop);
+        LoopWeights weights = bind_loop(loop, out->config.text.loop_adaptive ? 2 : 7);
         if (out->config.text.loop_passes > 1) {
             out->weights.loop = weights;
             for (auto& weight : loop.weights) { out->pending.push_back(std::move(weight)); }

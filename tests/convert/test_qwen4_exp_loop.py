@@ -10,7 +10,8 @@ import struct
 
 import numpy as np
 import pytest
-from safetensors.numpy import load_file, save_file
+from safetensors.numpy import save_file
+from safetensors.torch import load_file
 
 from tools.artifact.reader import Artifact
 from tools.convert.__main__ import main
@@ -63,11 +64,12 @@ def test_release_overlay_matches_author_weights(tmp_path, release):
         assert set(art.directory.components) == {"loop"}
         assert art.directory.components["loop"]["target"] == "text"
         assert len(art.directory.bindings) == len(art.objects) == 46
-        assert sum(prod(obj.shape) for obj in art.objects) == 12_812_288
+        assert sum(prod(obj.shape) for obj in art.objects) == sum(
+            v.numel() for k, v in values.items() if not k.startswith("layers."))
         for group, (stem, fields) in roles.items():
             for role, field in fields.items():
                 obj = art.directory.bindings[f"{group}/{role}"]["object"]
-                expected = values[f"{stem}.{field}"]
+                expected = values[f"{stem}.{field}"].float().numpy()
                 if field.endswith(".weight"):
                     expected = (expected.astype(np.float64) + 1).astype(np.float32)
                 assert art.object(obj).format == "fp32"
@@ -81,8 +83,9 @@ def test_release_overlay_matches_author_weights(tmp_path, release):
 ])
 def test_release_incompatible_parameters_refused(tmp_path, release, field, value, error):
     source, target = release
-    if field.endswith(".lora_b") and json.loads(source.with_suffix(".json").read_bytes())["step"] == 180:
-        pytest.skip("v2.2 contains no LoRA projections")
+    metadata = json.loads(source.with_suffix(".json").read_bytes())
+    if field.endswith(".lora_b") and metadata.get("step") != 40:
+        pytest.skip("this release contains no LoRA projections")
     path = tmp_path / source.name
     shutil.copyfile(source, path)
     with SafetensorsSource(path) as store:
@@ -92,8 +95,11 @@ def test_release_incompatible_parameters_refused(tmp_path, release, field, value
         stream.write(struct.pack("<f", value))
         stream.seek(0)
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    metadata = json.loads(source.with_suffix(".json").read_bytes())
-    metadata["sha256"] = digest
-    path.with_suffix(".json").write_text(json.dumps(metadata))
+    if "step" in metadata:
+        metadata["sha256"] = digest
+        path.with_suffix(".json").write_text(json.dumps(metadata))
+    else:
+        shutil.copyfile(source.with_suffix(".json"), path.with_suffix(".json"))
+        error = "SHA-256 differs"
     with Artifact(target) as base, SafetensorsSource(path) as store, pytest.raises(ValueError, match=error):
         build_companion(base.directory.components["text"]["config"], store)

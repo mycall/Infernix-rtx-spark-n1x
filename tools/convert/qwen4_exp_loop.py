@@ -1,4 +1,4 @@
-"""Convert the trained Qwen4-35B-A3B step-40 or v2.2 loop to a standalone FP32 component."""
+"""Convert the trained Qwen4-35B-A3B loop to a standalone FP32 component."""
 
 from __future__ import annotations
 
@@ -17,17 +17,19 @@ MIXER_LAYERS = (15, 19, 23, 27)
 CORE = (12, 28)
 STEP40_SHA256 = "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f"
 V22_SHA256 = "c1c81ce74de1d82389cdc172cbd4ff01404f2877853b45532389dcbdbb0f54cc"
+RAPID_SHA256 = "98d3d91d09a6b299be86755f19b9bbc235473a87616a78cc8c0eaa22b258b240"
+RAPID_METADATA_SHA256 = "6386e7d75d31d2b2053e13c0a7d5d66677f26e4e7d1e39a4d773202e0efdc1ce"
 RELEASES = {40: STEP40_SHA256, 180: V22_SHA256}
 
 
-def _release_config(metadata, target):
+def _release_config(metadata, target, *, rapid=False):
     if (target.get("architectures") != ["Qwen4ExpForCausalLM"]
             or target.get("num_hidden_layers") != 40 or target.get("hidden_size") != 2048
             or target.get("hc_count") != 4
             or target.get("layer_types") != (["linear_attention"] * 3 + ["full_attention"]) * 10):
         raise ValueError("loop adapter requires the Qwen4-35B-A3B 40-layer, 4 x 2048 stream target")
-    if (metadata.get("format") != "looped-qwen4-exp-v1" or metadata.get("version") != 1
-            or metadata.get("step") not in RELEASES):
+    if not rapid and (metadata.get("format") != "looped-qwen4-exp-v1" or metadata.get("version") != 1
+                      or metadata.get("step") not in RELEASES):
         raise ValueError("expected Qwen4-35B-A3B step-40 or v2.2 loop metadata")
     expected = {
         "core_start": CORE[0], "core_end": CORE[1], "hc_count": 4, "hidden_size": 2048,
@@ -38,7 +40,11 @@ def _release_config(metadata, target):
         "coda_lora_rank": 16, "coda_lora_layers": 8, "gate_lora_rank": 16,
         "coda_gate_lora_rank": 0,
     }
-    if metadata["step"] == 180:
+    if rapid:
+        # The pinned vLLM sidecar has no LoRAs, two trained slots and no unused slots.
+        expected.update(max_passes=3, lora_rank=0, coda_lora_rank=0, coda_lora_layers=0)
+        del expected["gate_lora_rank"], expected["coda_gate_lora_rank"]
+    elif metadata["step"] == 180:
         expected.update(lora_rank=0, coda_lora_rank=0, coda_lora_layers=0, gate_lora_rank=0, anchor_dropout=0.0)
     config = metadata.get("loop_config", {})
     for field, value in expected.items():
@@ -50,7 +56,7 @@ def _release_config(metadata, target):
         "gate_slots": config["max_passes"] - 1, "hc_count": config["hc_count"],
         "hidden_size": config["hidden_size"], "entry_rank": config["entry_rank"],
         "mixer_rank": config["mixer_rank"], "mixer_layers": config["mixer_layers"],
-        "delta_scale": "rms_match", "checkpoint_sha256": metadata["sha256"],
+        "delta_scale": "rms_match", "checkpoint_sha256": RAPID_SHA256 if rapid else metadata["sha256"],
     }
 
 
@@ -117,10 +123,10 @@ def _projection_fields(target, slots):
                 yield prefix + "rem_delta", (slots, 16)
 
 
-def _checked_values(source, name, shape):
+def _checked_values(source, name, shape, dtype="F32"):
     info = source.describe(name)
-    if info.dtype != "F32" or info.shape != shape:
-        raise ValueError(f"{name}: expected F32 {shape}, got {info.dtype} {info.shape}")
+    if info.dtype != dtype or info.shape != shape:
+        raise ValueError(f"{name}: expected {dtype} {shape}, got {info.dtype} {info.shape}")
     values = source.read_flat(name)
     if not torch.isfinite(values).all().item():
         raise ValueError(f"{name}: loop parameter contains non-finite values")
@@ -129,20 +135,22 @@ def _checked_values(source, name, shape):
 
 def build_companion(target: dict, source: SafetensorsSource) -> Model:
     """Read the target's config and the author's .safetensors/.json pair. No base tensors are read."""
-    metadata = json.loads(source.path.with_suffix(".json").read_text(encoding="utf-8"))
-    config = _release_config(metadata, target)
+    data = source.path.with_suffix(".json").read_bytes()
+    metadata = json.loads(data)
+    rapid = hashlib.sha256(data).hexdigest() == RAPID_METADATA_SHA256
+    config = _release_config(metadata, target, rapid=rapid)
     with source.path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != config["checkpoint_sha256"]:
             raise ValueError("loop checkpoint SHA-256 differs from its metadata")
     model = Model({"loop": {"target": "text", "config": config}}, target=target)
     active = list(_active_fields(config))
-    projections = dict(_projection_fields(target, config["gate_slots"])) if metadata["step"] == 40 else {}
+    projections = dict(_projection_fields(target, config["gate_slots"])) if metadata.get("step") == 40 else {}
     shapes = {name: shape for name, _, shape, _, _ in active} | projections
     names = set(source.weight_map)
     if names != shapes.keys():
         raise ValueError(f"loop tensor names differ: missing {sorted(shapes.keys() - names)[:4]}, "
                          f"unexpected {sorted(names - shapes.keys())[:4]}")
-    if (metadata.get("num_tensors") != len(shapes)
+    if not rapid and (metadata.get("num_tensors") != len(shapes)
             or metadata.get("num_parameters") != sum(prod(shape) for shape in shapes.values())):
         raise ValueError("loop tensor counts differ from metadata")
     for name, shape in projections.items():
@@ -150,12 +158,15 @@ def build_companion(target: dict, source: SafetensorsSource) -> Model:
         if name.endswith(".lora_b") and values.count_nonzero().item():
             raise ValueError(f"{name}: nonzero projection updates are unsupported")
     for name, binding, shape, output_shape, is_norm in active:
-        values = _checked_values(source, name, shape).reshape(output_shape)
+        matrix = name.endswith((".entry_a", ".entry_b", ".mix_a", ".mix_b"))
+        dtype = "BF16" if rapid and matrix else "F32"
+        values = _checked_values(source, name, shape, dtype).float().reshape(output_shape)
         if is_norm:
-            # The v1 checkpoint stores zero-centred norm offsets. The Op consumes FP32 gains.
+            # Match the v1 offset convention and Rapid's vLLM GroupedOnePlusRMSNorm
+            # for its cross_pass_mixers export (not the separate core_steps export).
             values = values + 1.0
         model.add(Parameter(binding, output_shape, array_source(values, name),
                             direct_format="fp32", residency="loop"))
-    if config["checkpoint_sha256"] != RELEASES[metadata["step"]]:
+    if not rapid and config["checkpoint_sha256"] != RELEASES[metadata["step"]]:
         raise ValueError("unsupported Qwen4-35B-A3B checkpoint: expected the published SHA-256 for this step")
     return model

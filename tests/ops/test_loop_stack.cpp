@@ -207,6 +207,56 @@ int check_loop_cd() {
     return verify_pointwise("LoopCD first exit", all, expected, PointwiseCriterion{1e-6, .00395});
 }
 
+void check_adaptive_exit() {
+    constexpr int hidden = 2048, width = 4 * hidden, columns = 65;
+    auto first = random_values(width * columns, 121, -1.F, 1.F);
+    auto second = random_values(width * columns, 122, -1.F, 1.F);
+    auto last = random_values(width * columns, 123, -1.F, 1.F);
+    // Correlated streams on either side of both thresholds, plus zero and opposite streams.
+    for (int t = 0; t < columns; ++t) {
+        for (int s = 0; s < 4; ++s) {
+            for (int j = 0; j < hidden; ++j) {
+                const int i = t * width + s * hidden + j;
+                const float common = j % 2 ? 1.F : -1.F;
+                first[i] = t == 0 ? 0.F : first[i] + common * ((t % 8) * .06F);
+                second[i] = t == 0 ? (s < 2 ? common : -common) :
+                            second[i] + common * (((t / 8) % 8) * .06F);
+            }
+        }
+    }
+    round_to_bf16(first);
+    round_to_bf16(second);
+    round_to_bf16(last);
+    auto score = [](const float* x) {
+        double sum[2048]{};
+        for (int s = 0; s < 4; ++s, x += hidden) {
+            double square = 0;
+            for (int j = 0; j < hidden; ++j) { square += double(x[j]) * x[j]; }
+            for (int j = 0; j < hidden; ++j) { sum[j] += x[j] / (std::sqrt(square) + 1.e-8); }
+        }
+        double result = 4;
+        for (double component : sum) { result -= component * component / 4; }
+        return result;
+    };
+    auto a = to_device_bf16(first), b = to_device_bf16(second), c = to_device_bf16(last);
+    Tensor x(a.p, DType::BF16, {width, columns}), y(b.p, DType::BF16, {width, columns});
+    Tensor z(c.p, DType::BF16, {width, columns});
+    ops::loop_adaptive_exit(z, x, y, nullptr);
+    const auto output = from_device_bf16(c.p, last.size());
+    int counts[3]{};
+    for (int t = 0; t < columns; ++t) {
+        const auto start = width * t;
+        const int pass = score(first.data() + start) <= 2.536153 ? 0 :
+                         score(second.data() + start) <= 2.607781 ? 1 : 2;
+        ++counts[pass];
+        const auto& expected = pass == 0 ? first : pass == 1 ? second : last;
+        for (int j = start; j < start + width; ++j) {
+            if (output[j] != expected[j]) { throw std::runtime_error("wrong adaptive exit column"); }
+        }
+    }
+    for (int count : counts) { if (!count) { throw std::runtime_error("missing adaptive exit case"); } }
+}
+
 int run_case(int hidden, int rank, int columns, bool stress) {
     Case fixture(hidden, rank, columns);
     auto x = Case::stack(hidden, columns, 91);
@@ -228,6 +278,7 @@ int run_case(int hidden, int rank, int columns, bool stress) {
 
 INFERNIX_OP_TEST(loop_stack) {
     if (cuda_unavailable()) { return 77; }
+    check_adaptive_exit();
     int failures = check_loop_cd();
     failures += run_case(2048, 128, 1, false);
     failures += run_case(2048, 128, 9, false);

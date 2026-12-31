@@ -42,11 +42,15 @@ inline void apply_loop_visit(const TextConfig& config, const std::vector<Paramet
     const auto v = layer_visit(config, visit);
     const auto streams = static_cast<std::int32_t>(config.hc.streams);
     // The first exit is distinct from both the pre-core anchor and the penultimate exit.
-    if (config.loop_cd && v.layer == kLoopStart + kLoopLayers) {
-        ops::loop_cd_hidden(residual, first_exit, stream, mask, width);
+    if (v.layer == kLoopStart + kLoopLayers) {
+        if (config.loop_adaptive) {
+            ops::loop_adaptive_exit(residual, first_exit, previous, stream);
+        } else if (config.loop_cd) {
+            ops::loop_cd_hidden(residual, first_exit, stream, mask, width);
+        }
     }
     if (v.layer == kLoopStart) {
-        if (config.loop_cd && v.pass == 1) {
+        if (config.needs_first_exit() && v.pass == 1) {
             CUDA_CHECK(cudaMemcpyAsync(first_exit.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, stream));
         }
         Tensor& saved = v.pass == 0 ? anchor : previous;

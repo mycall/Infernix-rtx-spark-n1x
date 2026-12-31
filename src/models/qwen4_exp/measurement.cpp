@@ -51,6 +51,7 @@ std::string prefill_signature(const Model& model) {
                {"design_reference", t.design_reference}};
     // Reconstructing a recurrent prefix traverses the core once per pass.
     if (t.loop_cd) { facts["loop_cd_omega"] = 0.15; }
+    if (t.loop_adaptive) { facts["adaptive_exit"] = {2.536153, 2.607781}; }
     if (t.loop_passes > 1) { facts["loop_passes"] = t.loop_passes; }
     if (config.vision) {
         const auto& v   = *config.vision;

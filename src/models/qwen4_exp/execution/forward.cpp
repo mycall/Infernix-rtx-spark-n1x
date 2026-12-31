@@ -488,14 +488,14 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
     if (config_.loop_passes > 1) {
         anchor = work_.alloc(DType::BF16, {W, T});
         previous = work_.alloc(DType::BF16, {W, T});
-        if (config_.loop_cd) { first_exit = work_.alloc(DType::BF16, {W, T}); }
+        if (config_.needs_first_exit()) { first_exit = work_.alloc(DType::BF16, {W, T}); }
     }
     Tensor pre_norm_buf;
     const Tensor* pre_norm    = nullptr;
     auto can_pre_norm_layer   = [&](std::uint32_t visit) {
         const auto next = layer_visit(config_, visit);
         const auto next_layer = next.layer;
-        if (config_.loop_cd && next_layer == kLoopStart + kLoopLayers) { return false; }
+        if (config_.needs_first_exit() && next_layer == kLoopStart + kLoopLayers) { return false; }
         // Entry and cross-pass mixers change the residual before this layer's norm.
         if (next.pass > 0 && (next_layer == kLoopStart || config_.layer_types[next_layer] == MixerKind::Attention)) {
             return false;

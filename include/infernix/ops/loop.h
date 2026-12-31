@@ -42,6 +42,12 @@ void loop_stack_entry(const Tensor& anchor, const Tensor& previous, std::int32_t
 void loop_cd_hidden(Tensor& last, const Tensor& first, cudaStream_t stream,
                     const std::uint8_t* mask = nullptr, int sequence_width = 1);
 
+// Rapid-MLX vLLM Auto. Three distinct BF16 [8192,T] core exits. For each token, let
+// u_i = stream_i / (L2(stream_i) + 1e-8) for its four 2048-wide streams. Select
+// the first exit if 4 - ||sum(u_i)||^2/4 <= 2.536153, otherwise the second at
+// <= 2.607781, otherwise keep last. FP32 reductions, exact BF16 column copy.
+void loop_adaptive_exit(Tensor& last, const Tensor& first, const Tensor& second, cudaStream_t stream);
+
 // n = previous/rms(previous)*norm, delta = up^T down^T n.
 // x <- x + g_kappa*x + g_gamma*match(delta,x). Only x is updated, in place.
 void loop_stack_mix(Tensor& x, const Tensor& previous, std::int32_t streams,

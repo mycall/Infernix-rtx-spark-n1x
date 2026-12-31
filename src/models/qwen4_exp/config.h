@@ -145,7 +145,9 @@ struct TextConfig {
     std::uint32_t loop_passes = 1;
     bool loop_cd = false;
     bool loop_v22 = false;
-    [[nodiscard]] unsigned loop_stacks() const { return loop_cd ? 4U : (loop_passes > 1 ? 3U : 1U); }
+    bool loop_adaptive = false;
+    [[nodiscard]] bool needs_first_exit() const { return loop_cd || loop_adaptive; }
+    [[nodiscard]] unsigned loop_stacks() const { return needs_first_exit() ? 4U : (loop_passes > 1 ? 3U : 1U); }
     std::uint32_t hidden_size             = 0;
     std::uint32_t vocab_size              = 0;
     std::uint32_t num_hidden_layers       = 0;

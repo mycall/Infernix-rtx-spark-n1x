@@ -226,7 +226,61 @@ __global__ void contrast(bf16* last, const bf16* first, int width, const std::ui
     }
 }
 
+// One CTA owns one token. All three passes have already updated their own
+// recurrent histories, as in the Rapid-MLX NVIDIA path. Only the coda input changes.
+__global__ void adaptive_exit(bf16* last, const bf16* first, const bf16* second) {
+    constexpr int hidden = 2048, streams = 4, width = streams * hidden;
+    __shared__ float sums[streams + 1][kThreads / kWarpSize], norm[streams];
+    __shared__ int selected;
+    const auto offset = static_cast<std::size_t>(blockIdx.x) * width;
+    for (int pass = 0; pass < 2; ++pass) {
+        const bf16* candidate = (pass ? second : first) + offset;
+        float square[streams] = {};
+        for (int i = threadIdx.x; i < hidden; i += kThreads) {
+            #pragma unroll
+            for (int s = 0; s < streams; ++s) {
+                const float x = __bfloat162float(candidate[s * hidden + i]);
+                square[s] = fmaf(x, x, square[s]);
+            }
+        }
+        #pragma unroll
+        for (int s = 0; s < streams; ++s) {
+            const float total = block_reduce_sum<kThreads>(square[s], sums[s]);
+            if (!threadIdx.x) { norm[s] = sqrtf(total) + 1.e-8F; }
+        }
+        __syncthreads();
+        float magnitude = 0;
+        for (int i = threadIdx.x; i < hidden; i += kThreads) {
+            float component = 0;
+            #pragma unroll
+            for (int s = 0; s < streams; ++s) {
+                component += __bfloat162float(candidate[s * hidden + i]) / norm[s];
+            }
+            magnitude = fmaf(component, component, magnitude);
+        }
+        magnitude = block_reduce_sum<kThreads>(magnitude, sums[streams]);
+        if (!threadIdx.x) { selected = 4.F - 0.25F * magnitude <= (pass ? 2.607781F : 2.536153F); }
+        __syncthreads();
+        if (selected) {
+            for (int i = threadIdx.x; i < width; i += kThreads) { last[offset + i] = candidate[i]; }
+            return;
+        }
+    }
+}
+
 } // namespace
+
+void loop_adaptive_exit(Tensor& last, const Tensor& first, const Tensor& second, cudaStream_t stream) {
+    const int columns = last.ne[1];
+    if (columns <= 0 || !matrix(last, DType::BF16, 8192, columns) ||
+        !matrix(first, DType::BF16, 8192, columns) || !matrix(second, DType::BF16, 8192, columns) ||
+        last.data == first.data || last.data == second.data || first.data == second.data) {
+        throw std::invalid_argument("adaptive loop requires three distinct BF16 [8192,T] exits");
+    }
+    adaptive_exit<<<columns, kThreads, 0, stream>>>(static_cast<bf16*>(last.data),
+        static_cast<const bf16*>(first.data), static_cast<const bf16*>(second.data));
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void loop_cd_hidden(Tensor& last, const Tensor& first, cudaStream_t stream,
                     const std::uint8_t* mask, int sequence_width) {

@@ -265,7 +265,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                "Qwen4 loop adapter: " + std::to_string(t.loop_passes) + " pass(es), " +
                std::to_string(t.attention_layers) + " attention and " + std::to_string(t.gdn_layers) +
                " recurrent visits (" + options.loop_adapter.filename().string() + ")" +
-               (t.loop_cd ? " LoopCD enabled (omega=0.15, first exit, high/xhigh requests only)" : " LoopCD off"));
+               (t.loop_adaptive ? " Rapid-MLX adaptive exit (three passes, per-token selection)" :
+                t.loop_cd ? " LoopCD enabled (omega=0.15, first exit, high/xhigh requests only)" : " LoopCD off"));
     }
     // The RAM ledger (design §19.3.7): the experts take what the reserve and every other planned
     // allocation leave, before anything is pinned or read. It is planned below with the Program's options.
