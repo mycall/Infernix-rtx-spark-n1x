@@ -289,9 +289,17 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
         CUDA_CHECK(cudaEventCreateWithFlags(&split_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
         CUDA_CHECK(cudaEventCreateWithFlags(&guess_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
     }
-    if (const auto& dflash2 = parameters_.model.config().dflash2) {
+    if (const auto& dspine2 = parameters_.model.config().dspine2) {
+        const DFlash2Config taps  = dspine2_round_config(*dspine2);
+        draft_taps_               = taps.target_layer_ids;
+        draft_taps_from_attn_mix_ = true;
+        dspine2_                  = true;
+        feature_rows_             = dim(taps.feature_width(config_.hidden_size));
+        dspine2_index_first_      = final_layer_visit(config_, 23).compact;
+    } else if (const auto& dflash2 = parameters_.model.config().dflash2) {
         draft_taps_               = dflash2->target_layer_ids;
         draft_taps_from_attn_mix_ = dflash2->causal;
+        feature_rows_             = dim(dflash2->feature_width(config_.hidden_size));
         if (draft_taps_from_attn_mix_) {
             for (const std::uint32_t tap : draft_taps_) {
                 if (tap + 1U >= config_.num_hidden_layers) {
@@ -570,8 +578,8 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
         pre_norm = next_norm_out;
     }
     // Invariant: `residual` is freshly allocated per run_range() call and only read by finish()
-    // when logit_columns > 0, residual_out is requested, or mtp_chunk is active. Any future consumer
-    // of `residual` after the layer loop must be added to this dequantize condition.
+    // when logit_columns > 0, residual_out is requested or mtp_chunk is active. Any future
+    // consumer of `residual` after the layer loop must be added to this dequantize condition.
     if (residual_is_fp8 &&
         (batch.logit_columns.ne[0] > 0 || batch.residual_out.data != nullptr || batch.mtp_chunk != nullptr)) {
         ops::hyper_connection_dequantize_fp8(h_fp8, h_scale, residual, S, device_.stream);
@@ -707,7 +715,8 @@ void Forward::layer(std::uint32_t visit, const ForwardBatch& batch, Tensor& resi
 }
 
 void Forward::capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, const Tensor& features) {
-    if (!draft_taps_from_attn_mix_ || features.data == nullptr || layer == 0) { return; }
+    if (!draft_taps_from_attn_mix_ || features.data == nullptr) { return; }
+    if (layer == 0) { return; }
     const std::uint32_t tap_key = layer - 1U;
     const auto& taps            = draft_taps_;
     const auto it               = std::find(taps.begin(), taps.end(), tap_key);
@@ -715,7 +724,7 @@ void Forward::capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, cons
     const std::int32_t H = dim(config_.hidden_size), T = xa.ne[1], n = features.ne[1];
     if (n <= 0) { return; }
     if (n > T || xa.dtype != DType::BF16 || features.dtype != DType::BF16 || xa.ne[0] != H ||
-        features.ne[0] != H * static_cast<std::int32_t>(taps.size())) {
+        features.ne[0] != feature_rows_) {
         throw std::invalid_argument("Qwen4Exp forward: drafter attn mix features do not match xa");
     }
     const std::int32_t tap_idx = static_cast<std::int32_t>(it - taps.begin());
@@ -748,6 +757,23 @@ Tensor Forward::mixer(std::uint32_t visit, const ForwardBatch& batch, const Tens
         return gdn(std::get<GdnParameters>(block.mixer), xa, compact, batch);
     }
     // A verification call records the raw index keys for the tail commit.
+    Tensor iq_out;
+    std::int32_t iq_col = 0;
+    if (dspine2_ && v.final_visit && batch.draft_features.data != nullptr && compact >= dspine2_index_first_) {
+        const std::int32_t idx     = static_cast<std::int32_t>(compact - dspine2_index_first_);
+        const std::int32_t n       = batch.draft_features.ne[1];
+        const std::int32_t iq_rows = dim(config_.qsa.index_heads * config_.qsa.index_head_dim);
+        const std::int32_t row     = 8 * dim(config_.hidden_size) + idx * iq_rows;
+        if (n > T || batch.draft_features.dtype != DType::BF16 || batch.draft_features.ne[0] != feature_rows_ ||
+            row + iq_rows > feature_rows_) {
+            throw std::invalid_argument("Qwen4Exp forward: DSpine2 index-query features do not match the call");
+        }
+        iq_out = Tensor(static_cast<std::byte*>(batch.draft_features.data) + 2ULL * static_cast<std::size_t>(row),
+                        DType::BF16, {iq_rows, n});
+        iq_out.nb[1] = batch.draft_features.nb[1];
+        iq_out.nb[2] = iq_out.nb[3] = iq_out.nb[1] * iq_out.ne[1];
+        iq_col = T - n;
+    }
     const AttentionCall call{.layer       = kv_.layers.at(compact),
                              .tails       = state_.qsa_tails.at(compact),
                              .key_records = batch.verify != nullptr
@@ -764,7 +790,9 @@ Tensor Forward::mixer(std::uint32_t visit, const ForwardBatch& batch, const Tens
                              .width            = batch.width,
                              .tree_rows        = (batch.verify != nullptr && batch.verify->tree_rows.data != nullptr)
                                                      ? &batch.verify->tree_rows
-                                                     : nullptr};
+                                                     : nullptr,
+                             .index_query_out    = iq_out,
+                             .index_query_column = iq_col};
     return attention(std::get<AttentionParameters>(block.mixer), xa, call);
 }
 
@@ -904,8 +932,34 @@ void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits
         Tensor gathered = work_.alloc(DType::BF16, {W, batch.logit_columns.ne[0]});
         ops::gather_columns(residual, batch.logit_columns, gathered, s);
         last = mix(parameters_.final_mixer, gathered, nullptr);
+        if (dspine2_ && batch.draft_features.data != nullptr) {
+            const std::int32_t n     = batch.draft_features.ne[1];
+            const std::int32_t count = std::min(n, last.ne[1]);
+            if (count > 0) {
+                const std::int32_t src_col = last.ne[1] - count;
+                const std::int32_t dst_col = n - count;
+                auto* dst = static_cast<std::byte*>(batch.draft_features.data) +
+                            2ULL * static_cast<std::size_t>(7 * H) +
+                            static_cast<std::size_t>(dst_col) * static_cast<std::size_t>(batch.draft_features.nb[1]);
+                CUDA_CHECK(cudaMemcpy2DAsync(dst, static_cast<std::size_t>(batch.draft_features.nb[1]),
+                                             static_cast<const std::byte*>(last.data) +
+                                                 static_cast<std::size_t>(src_col) * static_cast<std::size_t>(last.nb[1]),
+                                             static_cast<std::size_t>(last.nb[1]), 2ULL * static_cast<std::size_t>(H),
+                                             static_cast<std::size_t>(count), cudaMemcpyDeviceToDevice, s));
+            }
+        }
     } else {
         Tensor final_x = mix(parameters_.final_mixer, residual, nullptr);
+        if (dspine2_ && batch.draft_features.data != nullptr) {
+            const std::int32_t n    = batch.draft_features.ne[1];
+            const std::int32_t from = final_x.ne[1] - n;
+            auto* dst = static_cast<std::byte*>(batch.draft_features.data) + 2ULL * static_cast<std::size_t>(7 * H);
+            CUDA_CHECK(cudaMemcpy2DAsync(dst, static_cast<std::size_t>(batch.draft_features.nb[1]),
+                                         static_cast<const std::byte*>(final_x.data) +
+                                             static_cast<std::size_t>(from) * static_cast<std::size_t>(final_x.nb[1]),
+                                         static_cast<std::size_t>(final_x.nb[1]), 2ULL * static_cast<std::size_t>(H),
+                                         static_cast<std::size_t>(n), cudaMemcpyDeviceToDevice, s));
+        }
         last           = work_.alloc(DType::BF16, {H, batch.logit_columns.ne[0]});
         ops::gather_columns(final_x, batch.logit_columns, last, s);
     }
@@ -1160,6 +1214,22 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     Tensor ab = work_.alloc(DType::BF16, {2 * NV, T}); // the control projection: a's rows, then b's
     Tensor q, k, v;
     const bool ggml = p.projection.is_ggml() && p.projection.input_perm == nullptr;
+    // The control projection (a's and b's rows) reads only x, and only the gates read ab: a decode
+    // or verification call runs it on the shared expert's side stream (idle until the MoE) beside
+    // the input projection, joined after it. It allocates no workspace, so nothing the main stream
+    // allocates meanwhile can overlap it.
+    const bool control_side =
+        !invariant_a3b_call() && !ggml && !p.control.is_ggml() && !eager_chunk_ &&
+        experts_.shared_stream != nullptr &&
+        (decode || batch.verify != nullptr) &&
+        ops::linear_workspace_capacity_bytes(p.control.weight.qtype, p.control.weight.n,
+                                             p.control.weight.k, p.control.policy, T, T) == 0;
+    if (control_side) {
+        CUDA_CHECK(cudaEventRecord(experts_.shared_events[4], s));
+        CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[4], 0));
+        project(x, p.control, ab, work_, experts_.shared_stream, dense_routes());
+        CUDA_CHECK(cudaEventRecord(experts_.shared_events[5], experts_.shared_stream));
+    }
     if (fused_conv) {
         q = work_.alloc(DType::BF16, {KW, T});
         k = work_.alloc(DType::BF16, {KW, T});
@@ -1170,7 +1240,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                z_rows = z.view({VW, 1, T});
         ops::gdn_input_proj_conv_snapshot(x_rows, p.projection.weight, p.convolution, layer.conv, batch.slots,
                                           batch.slots, q_rows, k_rows, v_rows, z_rows, dense_routes(), s, &work_);
-        project_target(x, p.control, ab, s);
+        if (!control_side) { project_target(x, p.control, ab, s); }
     } else if (ggml && p.control.is_ggml() && p.control.input_perm == nullptr) {
         // A GGUF import's two projections of x in one call (one encoding of x), each part written to
         // its own tensor.
@@ -1214,18 +1284,22 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
             Tensor* parts[] = {&qkv, &z};
             ops::split_rows(projected, parts, s);
         }
-        project_target(x, p.control, ab, s);
+        if (!control_side) { project_target(x, p.control, ab, s); }
     }
+    if (control_side) { CUDA_CHECK(cudaStreamWaitEvent(s, experts_.shared_events[5], 0)); }
     // A verification of at most kGdnReplayConvMaxWidth columns evaluates its convolution and gates inside the
     // recurrence (gated_delta_net_replay_record_conv, the same bits as the composed kernels below; design §19.3.38).
     const bool has_tree    = batch.verify != nullptr && batch.verify->tree_rows.data != nullptr;
     const bool replay_conv = batch.verify != nullptr && !has_tree && batch.width <= ops::kGdnReplayConvMaxWidth &&
                              NK == 16 && (NV == 32 || NV == 48) && DK == 128 && DV == 128;
+    const bool replay_tree_conv =
+        batch.verify != nullptr && has_tree && batch.width <= ops::kGdnReplayTreeConvMaxWidth &&
+        NK == 16 && (NV == 32 || NV == 48) && DK == 128 && DV == 128;
     // Verification and prefill chunks evaluate the gates once for their recurrence; decode evaluates
     // them inside the recurrent update, except a GGUF import's (its third input holds A itself), whose
     // decode takes them from gdn_gating_direct too.
     Tensor gate, beta;
-    if (!replay_conv && (batch.verify != nullptr || batch.width > 1 || g.a_direct)) {
+    if (!replay_conv && !replay_tree_conv && (batch.verify != nullptr || batch.width > 1 || g.a_direct)) {
         gate = work_.alloc(DType::FP32, {NV, T});
         beta = work_.alloc(DType::FP32, {NV, T});
         if (g.a_direct) {
@@ -1235,7 +1309,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
         }
     }
 
-    if (!fused_conv && !replay_conv) {
+    if (!fused_conv && !replay_conv && !replay_tree_conv) {
         q = work_.alloc(DType::BF16, {KW, T});
         k = work_.alloc(DType::BF16, {KW, T});
         v = work_.alloc(DType::BF16, {VW, T});
@@ -1251,6 +1325,18 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                                                 ab.slice(0, NV, NV), p.a_log, p.dt_bias, g.a_direct, scale,
                                                 layer.recurrent, batch.slots, records.key, records.value, records.gate,
                                                 o_rows, s);
+    } else if (replay_tree_conv) {
+        if (batch.verify->valid_columns == nullptr) {
+            throw std::logic_error("Qwen4Exp GDN: tree verification requires valid_columns");
+        }
+        const std::int32_t Wd = batch.width, B = batch.batch;
+        auto layer    = state_.gdn->layer_view(index);
+        Tensor o_rows = o.view({DV, NV, Wd, B});
+        const Tensor valid_cols(const_cast<std::int32_t*>(batch.verify->valid_columns), DType::I32, {B});
+        ops::gated_delta_net_replay_record_conv(qkv.view({C, Wd, B}), p.convolution, layer.conv, ab.slice(0, 0, NV),
+                                                ab.slice(0, NV, NV), p.a_log, p.dt_bias, g.a_direct, scale,
+                                                layer.recurrent, valid_cols, batch.slots, batch.verify->tree_rows,
+                                                records.key, records.value, records.gate, o_rows, s);
     } else if (batch.verify != nullptr) {
         // Speculative verification: the convolution and recurrence run from the live states
         // without changing them, and the recurrence's inputs are recorded for the commit fold.
@@ -1450,7 +1536,7 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
             }
         }
     }
-    // The vector-quantized storages' exact window is addressed by the sequences' state slots.
+    // The windowed storage's exact window is addressed by the sequences' state slots.
     ops::QsaKVLayer layer = call.layer;
     if (layer.kv.window.present()) { layer.kv.window.slots = call.slots; }
     const bool vq = layer.kv.storage == KvCacheStorage::Vq2 || layer.kv.storage == KvCacheStorage::Q4KeyVq2Value;
@@ -1517,6 +1603,18 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
         ops::qsa_pool_keys(ik, p.index_key_norm, call.tails, layer, qsa_batch, geometry, s, call.tree_rows);
         if (call.kv_only) { return Tensor{}; }
         ops::qsa_index_query(iq, p.index_query_norm, call.rope_positions, geometry, s);
+        if (call.index_query_out.data != nullptr) {
+            const Tensor& dst           = call.index_query_out;
+            const std::int32_t n        = dst.ne[1], from = call.index_query_column;
+            const std::size_t row_bytes = 2ULL * static_cast<std::size_t>(config_.qsa.index_heads * config_.qsa.index_head_dim);
+            if (dst.dtype != DType::BF16 || dst.ne[0] != dim(config_.qsa.index_heads * config_.qsa.index_head_dim) ||
+                from < 0 || from + n > T || static_cast<std::size_t>(iq.nb[2]) != row_bytes) {
+                throw std::invalid_argument("Qwen4Exp forward: index-query capture does not match the call");
+            }
+            CUDA_CHECK(cudaMemcpy2DAsync(dst.data, static_cast<std::size_t>(dst.nb[1]),
+                                         static_cast<const std::byte*>(iq.data) + static_cast<std::size_t>(from) * row_bytes,
+                                         row_bytes, row_bytes, static_cast<std::size_t>(n), cudaMemcpyDeviceToDevice, s));
+        }
     }
 
     Tensor out = work_.alloc(DType::BF16, {D, dim(a.heads), T});
@@ -1732,7 +1830,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t visit
     // verification calls on its own stream while the routed experts compute too. It reads only x,
     // and its scoped workspace lies past every buffer the routed experts use; this stream allocates
     // nothing more until the join. Eager prefill chunks keep the serial order: the side stream there
-    // (candidates W18) measured flat twice (removed 2026-10-28).
+    // measured flat twice (removed 2026-10-28).
     const bool side = !eager_chunk_ && experts_.shared_stream != nullptr;
     // The routed experts' activation encoding needs x alone, so it runs on the side stream beside the router and
     // the route (it followed the route on the call's critical path, ~3 us a layer); a call without one (an NVFP4
@@ -1746,15 +1844,20 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t visit
         CUDA_CHECK(cudaEventRecord(experts_.shared_events[3], experts_.shared_stream));
     }
     const bool early_shared = side && !early && source.staging_slots == 0 && !streamed_chunk;
-    if (early_shared) {
-        CUDA_CHECK(cudaEventRecord(experts_.shared_events[0], s));
-        CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[0], 0));
-    }
     const Tensor* rows[] = {&p.router, &p.shared_score};
     if (fast_.router_mma && T >= kRouterMmaMinColumns) {
         ops::projection_fp32_router_mma(x, rows, logits, s);
     } else {
         ops::projection_fp32(x, rows, logits, s);
+    }
+    // Start device-resident shared-expert work immediately after the router finishes rather than
+    // before it: launching 64-CTA shared_swiglu alongside the router fills all 48 GB10 SMs before
+    // route_dispatch becomes eligible and stalls 1-CTA route_dispatch for ~11 us/layer. Forking
+    // here lets higher-priority compute launch route_dispatch immediately on SM 0 while lower-
+    // priority shared_stream fills the remaining 47 idle SMs during route_dispatch and wide::plan.
+    if (early_shared) {
+        CUDA_CHECK(cudaEventRecord(experts_.shared_events[0], s));
+        CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[0], 0));
     }
     if (!route_plans) { ops::moe_route_dispatch(logits, K, routing, dispatch, route_log, s); }
     if (route_tap != nullptr &&

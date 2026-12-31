@@ -191,6 +191,11 @@ void test_loop_state_layout() {
                 require(part.kind == kind && part.index == slot, "restore reads the same slot the visit writes");
                 require(mapped.final_visit == (layer < 12 || layer >= 28 || pass + 1 == passes),
                         "feature capture selects the last visit to its physical block");
+                if (mapped.final_visit) {
+                    const auto tap = execution::final_layer_visit(c, layer);
+                    require(tap.layer == layer && tap.compact == slot && tap.final_visit,
+                            "drafter reads the final target state for each stored layer");
+                }
             }
         };
         check_span(0, 12, 0);

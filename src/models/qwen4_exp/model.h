@@ -74,7 +74,7 @@ private:
 
     // Borrowers are declared after the backing they view, so they are destroyed first.
     artifact::MaterializedArtifact backing_;
-    std::optional<artifact::MaterializedArtifact> draft_backing_; // the DFlash2 companion's weights
+    std::optional<artifact::MaterializedArtifact> draft_backing_; // the DFlash2 or DSpine2 companion's weights
     std::optional<artifact::MaterializedArtifact> loop_backing_;
     std::optional<ExpertStore> expert_store_; // the streamed banks' multipliers back banks_
     Config config_;

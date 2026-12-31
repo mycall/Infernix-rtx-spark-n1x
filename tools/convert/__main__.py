@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
+from . import dspine2
 from . import nemochonk
 from . import qwen4_exp
 from .screen import add_screen_heads, describe_screen_heads, reconcile_screen_heads
@@ -131,7 +132,8 @@ def main(argv=None):
         "--components",
         default="text",
         help="comma-separated text,vision,mtp,dflash,dflash2; dflash2 alone writes a Qwen4Exp "
-        "or NemoChonk DFlash2 companion artifact (--model: the target checkpoint); loop alone writes a Qwen4-35B-A3B "
+        "or NemoChonk DFlash2 companion artifact (--model: the target checkpoint); "
+        "dspine2 alone converts the DSpine2 drafter checkpoint; loop alone writes a Qwen4-35B-A3B "
         "loop adapter (--model: the target artifact, --source loop=ckpt_best.safetensors)",
     )
     parser.add_argument(
@@ -221,7 +223,8 @@ def main(argv=None):
         nemochonk_src = not loop and nemochonk.is_nemochonk(base.config, base.root)
         companion = "text" not in components
         if companion and (
-            not (loop or (components == ("dflash2",) and (qwen4 or nemochonk_src)))
+            components not in (("loop",), ("dflash2",), ("dspine2",))
+            or (components == ("dflash2",) and not (qwen4 or nemochonk_src))
             or args.gguf
             or args.mmproj
             or args.proposal
@@ -231,8 +234,9 @@ def main(argv=None):
             or overrides
         ):
             raise ValueError(
-                "without text, use --components loop with a Qwen4-35B-A3B artifact or "
-                "--components dflash2 with a Qwen4Exp or NemoChonk checkpoint; "
+                "without text, use --components loop with a Qwen4-35B-A3B artifact, "
+                "--components dflash2 with a Qwen4Exp or NemoChonk checkpoint, or "
+                "--components dspine2 with a DSpine2 drafter checkpoint; "
                 "no GGUF, proposal, screen, n-gram or resource options apply"
             )
         gguf_store = None
@@ -253,6 +257,10 @@ def main(argv=None):
 
             target = base.directory.components.get("text", {}).get("config", {})
             model = build_companion(target, sources["loop"])
+        elif components == ("dspine2",):
+            if not dspine2.is_dspine2(base.config):
+                raise ValueError("--components dspine2 converts a Qwen4DSpine2DraftModel checkpoint (--model)")
+            model = dspine2.build_model(base)
         elif companion:
             model = (
                 nemochonk.build_dflash2_companion(base, sources["dflash2"])

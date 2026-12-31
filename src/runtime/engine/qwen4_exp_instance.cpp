@@ -101,18 +101,23 @@ void validate(const EngineOptions& options) {
     }
     if (options.speculative.backend == SpeculativeBackend::DFlash || options.speculative.ngram_archive_bytes != 0) {
         throw std::invalid_argument("Qwen3.8-Flash-Next speculates with its MTP drafter, a DFlash2 drafter "
-                                    "(--spec dflash2 --draft-model FILE) and n-gram copy proposals");
+                                    "(--spec dflash2 --draft-model FILE), a DSpine2 drafter (--spec dspine "
+                                    "--draft-model FILE) and n-gram copy proposals");
     }
     // Verification widths up to 8 keep its dense routes column-invariant (design 11.3); its rounds
     // verify chains.
-    if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
+    if ((options.speculative.backend == SpeculativeBackend::DFlash2 ||
+         options.speculative.backend == SpeculativeBackend::DSpine) &&
         (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > 7)) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next DFlash2 drafts 1-7 tokens per round (--draft-tokens)");
+        throw std::invalid_argument("Qwen4Exp DFlash2/DSpine2 drafts 1-7 tokens per round (--draft-tokens)");
     }
-    if (options.speculative.draft_tree_auto ||
-        std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
+    if (options.speculative.backend == SpeculativeBackend::DSpine &&
+        (options.kv_cache == KvCacheStorage::Vq2 || options.kv_cache == KvCacheStorage::Q4KeyVq2Value)) {
+        throw std::invalid_argument("Qwen4Exp DSpine2 does not read the vector-quantized KV storages (--kv-dtype vq2/k4v2)");
+    }
+    if (std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
                     [](std::uint32_t nodes) { return nodes != 0; })) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next verifies chains: --draft-tree-nodes is not supported");
+        throw std::invalid_argument("Qwen3.8-Flash-Next verifies chains: explicit --draft-tree-nodes N is not supported");
     }
     // The lossless route (TextConfig::lossless; docs/maintainer/lossless-route.md §2a, §3a): every
     // operation correctly rounded; causal scoring takes each window in one call (its prefill chunk),
@@ -175,6 +180,10 @@ Qwen4ExpInstance::~Qwen4ExpInstance() = default;
 
 ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceContext& device, EnginePlan* planned) {
     validate(options);
+    if (options.speculative.draft_tree_auto) {
+        report(options, DiagnosticLevel::Warning,
+               "--draft-tree-nodes auto does not run on Qwen4Exp; rounds verify chains");
+    }
     const auto start = std::chrono::steady_clock::now();
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path);
@@ -200,10 +209,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     }
     const auto qwen4_load = [&](bool stream_experts) {
         auto load = models::load_options(options, models::Architecture::Qwen4Exp);
-        if (options.purpose == EnginePurpose::Generation && options.fast_paths && !options.lossless) {
-            const auto fp_config = models::qwen4_exp::fast_path_configuration(reader.directory(), load, options.kv_cache);
-            load.lm_head_screen  = models::qwen4_exp::fast_path_applies(FastPath::ScreenedLmHead, fp_config, options) &&
-                                  models::qwen4_exp::fast_path_qualified(FastPath::ScreenedLmHead, fp_config);
+        if (options.purpose == EnginePurpose::Generation && !options.lossless) {
+            bool screened_head_default = false;
+            if (options.fast_paths) {
+                const auto fp_config = models::qwen4_exp::fast_path_configuration(reader.directory(), load, options.kv_cache);
+                screened_head_default = models::qwen4_exp::fast_path_applies(FastPath::ScreenedLmHead, fp_config, options) &&
+                                        models::qwen4_exp::fast_path_qualified(FastPath::ScreenedLmHead, fp_config);
+            }
+            // DSpine2 Pass 1 screens candidates with screen/output_head without altering target verification
+            // (which stays on the exact head unless FastPath::ScreenedLmHead is selected).
+            load.lm_head_screen = screened_head_default ||
+                                  (load.dspine() && options.speculative.proposal_head != ProposalHead::Optimized);
         }
         load.stream_experts = stream_experts;
         load.device_experts = device_experts;
@@ -223,7 +239,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         const auto probe              = models::qwen4_exp::plan_load(reader, qwen4_load(false));
         const std::uint64_t lora_bytes =
             probe.lora() != nullptr ? probe.lora()->device_bytes(options.lossless) : 0;
-        const std::uint64_t resident  = probe.device_bytes() + lora_bytes + probe.pinned_expert_bytes();
+        const std::uint64_t resident =
+            probe.device_bytes() + probe.dspine2_table_bytes() + lora_bytes + probe.pinned_expert_bytes();
         const std::uint64_t free_vram = open_vram_budget_source(device.device)->query().device_free;
         const auto gib = [](std::uint64_t bytes) {
             char text[32];
@@ -303,7 +320,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.mtp_draft_tokens   = options.speculative.backend == SpeculativeBackend::Mtp
                                              ? options.speculative.draft_tokens
                                              : 0U;
-    program_options.dflash2_draft_tokens = options.speculative.backend == SpeculativeBackend::DFlash2
+    program_options.dflash2_draft_tokens = options.speculative.backend == SpeculativeBackend::DFlash2 ||
+                                                   options.speculative.backend == SpeculativeBackend::DSpine
                                                ? options.speculative.draft_tokens
                                                : 0U;
     // A fixed draft length verifies every draft unless --spec-min-p asks for the cut.
@@ -380,9 +398,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         options.speculative.backend == SpeculativeBackend::Mtp &&
         (options.fast_paths || std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
                                          FastPath::SampledMtpDrafts) != options.fast_path_candidates.end());
-    // screened-lm-head's graphs and compact buffers: only when the LM head's screen was bound
-    // (--fast-path screened-lm-head; the path is unqualified by default).
-    program_options.screened_lm_head = plan.has_output_head_screen();
+    // screened-lm-head's graphs and compact buffers: only when target verification itself screens the
+    // LM head (--fast-path screened-lm-head or a qualified configuration), not when DSpine2 alone
+    // loads screen/output_head for Pass 1.
+    const auto base_load = qwen4_load(false);
+    program_options.screened_lm_head =
+        plan.has_output_head_screen() &&
+        (base_load.screened_lm_head ||
+         (options.fast_paths &&
+          models::qwen4_exp::fast_path_qualified(
+              FastPath::ScreenedLmHead,
+              models::qwen4_exp::fast_path_configuration(reader.directory(), base_load, options.kv_cache))));
     // fp16-gdn-state / bf16-gdn-state's smaller pool likewise.
     program_options.fp16_gdn_state = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
                                                FastPath::Fp16GdnState) != options.fast_path_candidates.end();
@@ -408,7 +434,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // for the n-gram table (its auto rule) and the Host tier.
     const auto device_plan =
         models::qwen4_exp::Program::plan_device(program_options, plan.config(), plan.public_token_count());
-    const std::uint64_t artifact_dense = plan.device_bytes();
+    const std::uint64_t artifact_dense = plan.device_bytes() + plan.dspine2_table_bytes();
     const std::uint64_t lora_bytes     = plan.lora() != nullptr ? plan.lora()->device_bytes(options.lossless) : 0;
     const std::uint64_t dense          = artifact_dense + lora_bytes;
     const std::uint64_t device_claim =
@@ -754,7 +780,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.preemption        = fast.selected(FastPath::Preemption);
     program_options.sampled_mtp_drafts = fast.selected(FastPath::SampledMtpDrafts);
     program_options.sampled_dflash_drafts =
-        options.speculative.backend == SpeculativeBackend::DFlash2 &&
+        (options.speculative.backend == SpeculativeBackend::DFlash2 ||
+         options.speculative.backend == SpeculativeBackend::DSpine) &&
         fast.selected(FastPath::BlockVerification);
     program_options.screened_lm_head   = fast.selected(FastPath::ScreenedLmHead);
     if (program_options.screened_lm_head) {
@@ -925,6 +952,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     metadata.weight_bytes   = stats.device_capacity_bytes + stats.pinned_bytes;
 
     EngineOptions resolved = options;
+    resolved.speculative.draft_tree_auto = false;
     if (prefix_auto) { resolved.context_cache.host_capacity_bytes = prefix_bytes; }
     return {std::move(instance), std::move(summary), std::move(metadata), std::move(resolved)};
 }

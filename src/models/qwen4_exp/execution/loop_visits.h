@@ -34,4 +34,11 @@ inline LayerVisit layer_visit(const TextConfig& c, std::uint32_t visit) {
             !core || extra + 1 == c.loop_passes};
 }
 
+// Drafter taps name stored layers. Their target KV and recurrent state belong to
+// the final visit, including for layers after the repeated core.
+inline LayerVisit final_layer_visit(const TextConfig& c, std::uint32_t layer) {
+    const auto extra = layer < kLoopStart ? 0U : (c.loop_passes - 1) * kLoopLayers;
+    return layer_visit(c, layer + extra);
+}
+
 } // namespace infernix::models::qwen4_exp::execution

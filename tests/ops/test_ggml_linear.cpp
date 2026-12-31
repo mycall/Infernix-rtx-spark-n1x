@@ -31,6 +31,7 @@
 #include <iostream>
 #include <algorithm>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <span>
 #include <stdexcept>
