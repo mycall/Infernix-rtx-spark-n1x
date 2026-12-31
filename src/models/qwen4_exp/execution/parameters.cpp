@@ -719,6 +719,24 @@ Parameters::Parameters(const Model& source) : model(source) {
         }
     }
 
+    // Every GDN route consumes FP32 control vectors. Expand BF16 words exactly
+    // once, before graph capture. Already-FP32 artifacts need no extra storage.
+    std::vector<std::uint32_t> controls;
+    const auto control = [&](WeightId id) {
+        Tensor t = prepare.tensor(id);
+        if (t.dtype == DType::FP32) { return t; }
+        if (t.dtype != DType::BF16 || !t.is_contiguous()) {
+            throw std::invalid_argument("GDN control must be a contiguous BF16 or FP32 vector");
+        }
+        if (controls.empty()) {
+            gdn_controls_ = DeviceBuffer(2 * w.layers.size() * c.gdn.value_heads * sizeof(float));
+        }
+        auto* out = static_cast<std::byte*>(gdn_controls_.p) + controls.size() * sizeof(float);
+        std::vector<std::uint16_t> words(static_cast<std::size_t>(t.numel()));
+        CUDA_CHECK(cudaMemcpy(words.data(), t.data, t.bytes(), cudaMemcpyDeviceToHost));
+        for (const auto word : words) { controls.push_back(std::uint32_t(word) << 16); }
+        return Tensor(out, DType::FP32, {t.ne[0]});
+    };
     for (std::size_t i = 0; i < w.layers.size(); ++i) {
         const auto& layer = w.layers[i];
         BlockParameters out;
@@ -730,8 +748,8 @@ Parameters::Parameters(const Model& source) : model(source) {
             const auto& g = std::get<GdnWeights>(layer.mixer);
             GdnParameters gdn{prepare.linear({g.query, g.key, g.value, g.z}),
                               prepare.linear({g.a_projection, g.b_projection}),
-                              prepare.tensor(g.a_log),
-                              prepare.tensor(g.dt_bias),
+                              control(g.a_log),
+                              control(g.dt_bias),
                               prepare.tensor(g.convolution),
                               prepare.tensor(g.norm),
                               prepare.linear({g.output})};
@@ -767,6 +785,9 @@ Parameters::Parameters(const Model& source) : model(source) {
                                           p.ngram_scale.valid() ? prepare.tensor(p.ngram_scale) : Tensor{}};
         }
         layers.push_back(std::move(out));
+    }
+    if (!controls.empty()) {
+        gdn_controls_.copy_from_host(controls.data(), controls.size() * sizeof(float), 0);
     }
     if (w.mtp) {
         const auto& m = *w.mtp;

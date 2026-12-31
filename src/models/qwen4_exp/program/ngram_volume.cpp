@@ -837,6 +837,7 @@ NgramTableConfig resolve_ngram_volume(const std::filesystem::path& path, const P
         case NgramRowFormat::Fp8E4m3: return width;
         case NgramRowFormat::Iq4Nl: return width % 32 == 0 ? width / 32 * 18 : 0;
         case NgramRowFormat::Bf16: return 2 * width;
+        case NgramRowFormat::Bf16P12: return width % 2 == 0 && width <= 254 ? width + width / 2 + 16 : 0;
         case NgramRowFormat::Nvfp4: return width % 16 == 0 ? width / 2 + width / 16 : 0;
         }
         return 0;
@@ -847,10 +848,10 @@ NgramTableConfig resolve_ngram_volume(const std::filesystem::path& path, const P
     }
     const std::uint16_t tag = read_le<std::uint16_t>(p + kFormatOffset);
     if (tag != 0) {
-        if (tag > 4) { fail("unknown n-gram row format tag " + std::to_string(tag)); }
+        if (tag > 6 || tag == 5) { fail("unknown n-gram row format tag " + std::to_string(tag)); }
         constexpr NgramRowFormat kTagged[] = {NgramRowFormat::Fp8E4m3, NgramRowFormat::Iq4Nl, NgramRowFormat::Bf16,
                                               NgramRowFormat::Nvfp4};
-        out.format = kTagged[tag - 1];
+        out.format = tag == 6 ? NgramRowFormat::Bf16P12 : kTagged[tag - 1];
         if (out.row_bytes != row_bytes_of(out.format)) {
             fail("n-gram rows of " + std::to_string(out.row_bytes) + " bytes differ from its format's");
         }
@@ -870,7 +871,7 @@ NgramTableConfig resolve_ngram_volume(const std::filesystem::path& path, const P
     // Its own volume (the artifact's format and volume id): the artifact's table and, for FP8 and
     // NVFP4, its scale.
     if (out.format == ple.table.format && out.volume_id == ple.table.volume_id) { return ple.table; }
-    // Another table of this model, in any of the four formats: its own geometry and id, and an FP8
+    // Another table of this model: its own geometry and id, and an FP8
     // table's scale or an NVFP4 table's multiplier from its header (a quantization's scale is a
     // property of the volume, not of the artifact).
     out.file_bytes = static_cast<std::uint64_t>(out.header_bytes) + out.blocks * out.block_bytes;
@@ -878,6 +879,11 @@ NgramTableConfig resolve_ngram_volume(const std::filesystem::path& path, const P
         out.rows_per_block != out.block_bytes / out.row_bytes ||
         out.blocks != (out.rows + out.rows_per_block - 1) / out.rows_per_block) {
         fail("the n-gram volume's geometry differs from this model's table");
+    }
+    if (out.format == NgramRowFormat::Bf16P12 &&
+        (read_le<std::uint16_t>(p + kScaleOffset) != 0 || read_le<std::uint32_t>(p + kNvfp4ScaleOffset) != 0 ||
+         out.volume_id == ple.table.volume_id)) {
+        fail("a BF16 P12 replacement requires its own volume id and no external scale");
     }
     if (out.format == NgramRowFormat::Fp8E4m3) {
         // Its header's scale, or a published volume's known one.

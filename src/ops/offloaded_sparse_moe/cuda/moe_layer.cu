@@ -5040,6 +5040,7 @@ void require_cpu_channel(const Tensor& x, const MoeExpertSource& source) {
     // on placement.
     require(source.activation != offloaded_moe::ExpertActivation::kA16 || source.cpu.narrow_a16 == source.narrow_a16,
             "CPU channel computes another W4A16 narrow arithmetic than the call");
+    require(source.cpu.shape == source.shape, "CPU channel computes another expert geometry than the call");
     require(!ggml_bank(source) || (source.cpu.ggml_a8 != 0) == source.ggml.a8,
             "CPU channel computes another GGUF activation route than the call (--a8-activations)");
 }
@@ -5075,7 +5076,7 @@ void prepare_x(const Tensor& x, const MoeExpertSource& source, std::int32_t max_
     if (ggml_bank(source) && a8_call(source, columns)) {
         launch_encode_x_ggml_a8(x, layout, stream);
     } else if (ggml_bank(source)) {
-        launch_encode_x_ggml(x, static_cast<int>(max_jobs), layout, stream);
+        launch_encode_x_ggml(x, source.shape, static_cast<int>(max_jobs), layout, stream);
     } else if (nvfp4_a8 || nvfp4_a8_wide) {
         launch_encode_x_nvfp4_a8(x, source, layout, stream);
     } else if (a16_nmma_call(source, columns, layout)) {
@@ -5194,7 +5195,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     require(reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0, "expert input must be 16-byte aligned");
     const bool ggml = ggml_bank(source);
     require(moe::wide::shape_supported(source.shape, source.activation, source.wide_a16,
-                                       ggml || source.ggml.gate_up_format == QType::FP8_E4M3FN_B128),
+                                       ggml, source.ggml.gate_up_format == QType::FP8_E4M3FN_B128),
             "experts: this expert geometry is registered for NVFP4 W4A16 banks on the exact, A4 residual and "
             "reference routes");
     // A shared job (design §8.6) adds one entry per column after the k*T routed ones.

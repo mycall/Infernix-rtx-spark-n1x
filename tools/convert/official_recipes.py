@@ -486,6 +486,45 @@ def qwen3_8_flash_next_nvfp4(model, recipe, sources):
     _flash_next_drafter(model, recipe)
 
 
+def qwen4_35b_a3b_fp8(model, recipe, sources):
+    """Import the official 35B FP8 target verbatim. Only MTP uses Q4/Q8."""
+    from .qwen4_exp import Fp8ExpertBankSource, import_fp8_expert_bank
+
+    config = model.config
+    expected = dict(num_hidden_layers=40, num_experts=256, num_experts_per_tok=8,
+                    hidden_size=2048, moe_intermediate_size=512)
+    if config.get("architectures") != ["Qwen4ExpForCausalLM"] or any(
+        config.get(key) != size for key, size in expected.items()
+    ):
+        raise ValueError("expected Qwen4-35B-A3B geometry")
+    table = config["ngram_table"]
+    if (table["format"], table["rows"], table["row_bytes"]) != ("fp8_e4m3fn", 160003584, 128):
+        raise ValueError("expected Qwen4-35B-A3B's original FP8 n-gram table")
+    for layer in range(40):
+        name = f"text/layers/{layer}/moe/experts"
+        bank = model.parameters[name].source
+        if not isinstance(bank, Fp8ExpertBankSource) or bank.shape != (256, 2048, 512):
+            raise ValueError(f"{name}: expected Qwen4-35B-A3B block-FP8 bank")
+        recipe.assign(name, format="fp8_e4m3fn_b128", layout="fp8_expert_b128_v1",
+                      method=import_fp8_expert_bank, activation_policy="A16Only")
+        recipe.group(name, shape=bank.shape)
+    # The official 35B controls are BF16. Keep their checkpoint words until
+    # native parameter preparation supplies FP32 operands to the GDN Ops.
+    for name in model.parameters:
+        if name.startswith("text/") and name.endswith(("/gdn/a_log", "/gdn/dt_bias")):
+            recipe.assign(name, format="bf16")
+    _flash_next_drafter(model, recipe)
+
+
+def qwen4_35b_a3b_dflash2(model, recipe, sources):
+    """RadixArk DFlash2 companion with NVFP4 MLPs and Q8 projections."""
+    qwen3_8_flash_next_dflash2(model, recipe, sources)
+    _dflash2_nvfp4_gate_up(model, recipe)
+    for layer in range(model.components["dflash2"]["config"]["num_hidden_layers"]):
+        recipe.assign(f"dflash2/layers/{layer}/mlp/down", format="nvfp4", method=nvfp4_mse,
+                      activation_policy="A16Only")
+
+
 def qwen4_35b_a3b_nvfp4(model, recipe, sources):
     """Qwen4-35B-A3B-NVFP4 (H=2048, I=512, 256 experts): bit-exact main model and vision tower
     (BF16 dense projections, ModelOpt NVFP4 routed experts in ``nvfp4_expert_rg16_v1``, FP8 n-gram
@@ -1378,6 +1417,8 @@ RECIPES = {
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
     "qwen3_5_moe_nvfp4_modelopt": qwen3_5_moe_nvfp4_modelopt,
     "qwen3_8_flash_next_nvfp4": qwen3_8_flash_next_nvfp4,
+    "qwen4_35b_a3b_fp8": qwen4_35b_a3b_fp8,
+    "qwen4_35b_a3b_dflash2": qwen4_35b_a3b_dflash2,
     "qwen4_35b_a3b_nvfp4": qwen4_35b_a3b_nvfp4,
     "qwen4_35b_a3b_fastq_rht16": qwen4_35b_a3b_fastq_rht16,
     "qwen4_35b_a3b_rht16_all": qwen4_35b_a3b_rht16_all,

@@ -1,0 +1,38 @@
+{
+  "fix-24": {
+    "id": "Python/24",
+    "prompt_sha256": "b4fd03383628a4f2e91a09fbd9d4378d91c658804a654a71ece7ce385c3f643c",
+    "test_sha256": "51f38ea00871d55df395724ed36b592477dc2d6b683b60498e9a3fa1b43c608b",
+    "seed": 66
+  },
+  "fix-116": {
+    "id": "Python/116",
+    "prompt_sha256": "037997c41760251a43ed52e472541ac2d5fac94f929379d2b1349f31e2f6d032",
+    "test_sha256": "055d6acde6de59908ff5a612d7d08f9249c93fb170a3c604d021ab63ddaf97fc",
+    "seed": 158
+  },
+  "fix-140": {
+    "id": "Python/140",
+    "prompt_sha256": "82d0d3bf0da476115fc2fd7066fae1d1f1afa823e96239dacfe8841284f7cbfe",
+    "test_sha256": "784978f7035f0cfd77c8530c4edd861322e5d4a89dbbfd469588cb2ec04df352",
+    "seed": 182
+  },
+  "fix-125": {
+    "id": "Python/125",
+    "prompt_sha256": "c1ac95a04bf31a664cd3e0eb568b966c571d60bf6c56cf4292953a24c3fe9bc1",
+    "test_sha256": "2d70691e2a68319670b774454cea815cc0b3ab54a40805f3f37741be0c429051",
+    "seed": 167
+  },
+  "lcb-49": {
+    "id": "leetcode/3714",
+    "prompt_sha256": "fbbfb17fb661310dd548c3970561095a9d5d8838a4ed25d0b876e9b3b46e2e0f",
+    "test_sha256": "eb2a0ef85c49ad7075abdb7273166cdbe651ce8215bc8a11b09815ee33bc474d",
+    "seed": 91
+  },
+  "lcb-54": {
+    "id": "atcoder/abc396_c",
+    "prompt_sha256": "10646e77f00486a36323e4781d7aad3ab7c55339c625e7c6e1eef6cad8219190",
+    "test_sha256": "eab283cd8f21f9b8553cc50406b78a985d54a669fbb85fe2ed5343735825a476",
+    "seed": 96
+  }
+}

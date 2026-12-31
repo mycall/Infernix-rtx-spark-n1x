@@ -105,6 +105,16 @@ decltype(auto) with_expert_geometry(const ExpertShape& shape, F&& f) {
     return f.template operator()<FlashNextExperts>();
 }
 
+[[nodiscard]] constexpr bool fp8_shape(const ExpertShape& shape) {
+    return shape == kFlashNextShape || shape == kQwen4_35BShape;
+}
+
+template <class F>
+decltype(auto) with_fp8_geometry(const ExpertShape& shape, F&& f) {
+    if (shape == kQwen4_35BShape) { return f.template operator()<Qwen4_35BExperts>(); }
+    return f.template operator()<FlashNextExperts>();
+}
+
 // Per-expert scalars from the checkpoint (design §6.1). alpha = fl32(weight_scale_2 * input_scale)
 // is derived once by the loader, so every route reads the same words.
 struct ExpertScales {

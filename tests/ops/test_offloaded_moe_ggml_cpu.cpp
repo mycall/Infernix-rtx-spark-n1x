@@ -143,7 +143,7 @@ void run(QType gu, QType down, std::mt19937& rng) {
     const moe::GgmlExpertFormat f{.gate_up = gu, .down = down,
                                   .gate_row_bytes = fp8 ? static_cast<std::uint32_t>(H) : row_bytes(gu, H),
                                   .down_row_bytes = fp8 ? static_cast<std::uint32_t>(I) : row_bytes(down, I)};
-    if (!moe::ggml_cpu_supported(f)) {
+    if (!moe::ggml_cpu_supported(f, moe::kFlashNextShape)) {
         std::fprintf(stderr, "FAIL: pair (%d, %d) is not supported\n", static_cast<int>(gu), static_cast<int>(down));
         ++g_failures;
         return;
@@ -183,7 +183,7 @@ void run(QType gu, QType down, std::mt19937& rng) {
                 xp[c] = x.data() + static_cast<std::size_t>(first + c) * H;
                 yp[c] = y.data() + static_cast<std::size_t>(c) * H;
             }
-            moe::ggml_expert_forward(isa, record.data(), f, ncols, xp, yp);
+            moe::ggml_expert_forward(isa, moe::kFlashNextShape, record.data(), f, ncols, xp, yp);
             std::size_t bad = 0;
             for (int c = 0; c < ncols; ++c) {
                 for (int r = 0; r < H; ++r) {
@@ -206,7 +206,7 @@ void run(QType gu, QType down, std::mt19937& rng) {
     std::uint16_t* yp[1] = {y.data()};
     const auto t0 = std::chrono::steady_clock::now();
     constexpr int kRepeats = 20;
-    for (int i = 0; i < kRepeats; ++i) { moe::ggml_expert_forward(best, record.data(), f, 1, xp, yp); }
+    for (int i = 0; i < kRepeats; ++i) { moe::ggml_expert_forward(best, moe::kFlashNextShape, record.data(), f, 1, xp, yp); }
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kRepeats;
     std::printf("pair (%d, %d): %.0f us per expert on one %s thread (%.2f GB/s)\n", static_cast<int>(gu),
                 static_cast<int>(down), us, moe::cpu_isa_name(best), static_cast<double>(record.size()) / us / 1e3);
@@ -238,7 +238,7 @@ void check_team_ggml(std::mt19937& rng) {
             xp[c] = x.data() + static_cast<std::size_t>(c) * H;
             yp[c] = want.data() + at(j, c);
         }
-        moe::ggml_expert_forward(moe::best_cpu_isa(), bank.data() + j * record, f, j + 1, xp, yp);
+        moe::ggml_expert_forward(moe::best_cpu_isa(), moe::kFlashNextShape, bank.data() + j * record, f, j + 1, xp, yp);
     }
     for (const int workers : {1, 3, 16})
     for (const int spin : {1 << 16, 0}) { // 0: idle workers park at once
@@ -392,10 +392,10 @@ void columns() {
                     xp[c] = x.data() + static_cast<std::size_t>(c) * H;
                     yp[c] = y.data() + static_cast<std::size_t>(c) * H;
                 }
-                moe::ggml_expert_forward(isa, record.data(), f, ncols, xp, yp);
+                moe::ggml_expert_forward(isa, moe::kFlashNextShape, record.data(), f, ncols, xp, yp);
                 constexpr int kRepeats = 30;
                 const auto t0 = std::chrono::steady_clock::now();
-                for (int i = 0; i < kRepeats; ++i) { moe::ggml_expert_forward(isa, record.data(), f, ncols, xp, yp); }
+                for (int i = 0; i < kRepeats; ++i) { moe::ggml_expert_forward(isa, moe::kFlashNextShape, record.data(), f, ncols, xp, yp); }
                 const double us =
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kRepeats;
                 std::printf("columns pair (%d, %d) %-12s ncols %d: %8.1f us per call, %7.1f us per column\n",

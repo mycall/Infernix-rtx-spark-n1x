@@ -2,6 +2,10 @@
 
 A from-scratch C++20/CUDA single-GPU inference engine tuned for **NVIDIA RTX Spark N1X** and built for **native Windows ARM64** with CUDA 13.5 and the `sm_121a` GPU target. Based on [Infernix](https://github.com/Wallawalla47) and [NInfer](https://github.com/Neroued/ninfer).
 
+For the official Qwen4-35B-A3B FP8 import and optional BF16 P12 table, see the
+[N1X build, qualification status and rollback instructions](docs/qwen4-fp8-n1x.md).
+Running `tools/run_qwen4_35b.ps1` without options still selects FastQ.
+
 ## Features
 
 - **Native `sm_121a` Execution**: Retuned CUDA kernels (`NVFP4 A4` TMA, `1:1` FP32 Tensor Core accumulation, 24 MiB L2 CTA rasterization) with unified-memory MoE residency and streaming Per-Layer Embedding (PLE) n-gram tables.

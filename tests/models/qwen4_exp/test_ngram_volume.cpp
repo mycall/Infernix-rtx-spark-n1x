@@ -191,6 +191,16 @@ void test_resolve(const std::filesystem::path& path) {
         check(refused(), name + "an NVFP4 volume with a negative multiplier is refused");
         write_header(path, rows, 160, 0x55, kScale, 4, kMultiplier);
         check(refused(), name + "a tag that disagrees with the row size is refused");
+        write_header(path, rows, 256, 0x55, 0, 6, 0);
+        const auto p12 = q4::resolve_ngram_volume(path, ple);
+        check(p12.format == q4::NgramRowFormat::Bf16P12 && p12.rows_per_block == 16 &&
+                  !p12.fp8_scale && !p12.nvfp4_scale, name + "self-contained P12 rows");
+        write_header(path, rows, 256, 0xAA, 0, 6, 0);
+        check(refused(), name + "P12 must have its own id");
+        write_header(path, rows, 256, 0x55, kScale, 6, 0);
+        check(refused(), name + "P12 cannot carry an FP8 scale");
+        write_header(path, rows, 208, 0x55, 0, 6, 0);
+        check(refused(), name + "128-wide P12 rows cannot replace 160-wide rows");
         write_header(path, rows, 90, 0x55, 0, 9, kMultiplier);
         check(refused(), name + "an unknown format tag is refused");
         write_header(path, rows, 160, 0x55);

@@ -194,6 +194,7 @@ private:
     // A GGUF import's GDN output permutation: input block j of the output projection is value head
     // gdn_value_perm_[j] (ggml's tiled order).
     DeviceBuffer gdn_value_perm_;
+    DeviceBuffer gdn_controls_; // exact FP32 operands for BF16 A_log and dt_bias
 };
 
 } // namespace infernix::models::qwen4_exp::execution

@@ -1,5 +1,6 @@
 #include "runtime/engine/qwen4_exp_instance.h"
 
+#include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/host_memory.h"
@@ -286,7 +287,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (const auto& own = plan.config().text.ple.table;
         table.format != own.format || table.volume_id != own.volume_id) {
         const auto name = [](models::qwen4_exp::NgramRowFormat format) {
-            return format == models::qwen4_exp::NgramRowFormat::Bf16    ? std::string("BF16")
+            return format == models::qwen4_exp::NgramRowFormat::Bf16P12 ? std::string("BF16_P12")
+                   : format == models::qwen4_exp::NgramRowFormat::Bf16    ? std::string("BF16")
                    : format == models::qwen4_exp::NgramRowFormat::Iq4Nl ? std::string("IQ4_NL")
                    : format == models::qwen4_exp::NgramRowFormat::Nvfp4 ? std::string("NVFP4")
                                                                         : std::string("FP8");
@@ -930,7 +932,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     summary.peak_staging_bytes   = stats.peak_staging_bytes;
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;
-    summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul"};
+    const auto expert_type = instance->parameters.layers.front().moe.bank->planes.gate_up_format;
+    const std::string expert_format(artifact::format_name(expert_type));
+    summary.weight_formats       = {"bf16", "fp32", expert_format};
     summary.context_cost         = std::move(context_cost.summary);
     summary.prefix_cache         = std::move(restore);
     summary.fast_path_configuration = models::qwen4_exp::describe(fast.configuration);
@@ -949,7 +953,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     metadata.vocab_size     = text.vocab_size;
     metadata.embedding_size = text.hidden_size;
     metadata.native_context = text.max_position_embeddings;
-    metadata.weights_id     = "nvfp4_mul";
+    metadata.weights_id     = expert_format;
     metadata.weight_bytes   = stats.device_capacity_bytes + stats.pinned_bytes;
 
     EngineOptions resolved = options;

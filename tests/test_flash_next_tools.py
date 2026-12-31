@@ -123,3 +123,44 @@ def test_reference_refuses_a_nan_mxfp8_scale(tmp_path):
     weights, _ = _mxfp8_checkpoint(tmp_path, torch.tensor([[127, 255], [127, 127]], dtype=torch.uint8))
     with pytest.raises(ValueError, match="NaN UE8M0"):
         weights.get("a.weight")
+
+
+def test_frozen_logits_compare_full_vocabulary():
+    import numpy as np
+    from tools.flash_next.qwen4_logits import score
+
+    rows = np.array([[0, 0], [0, 0]], dtype=np.float32)
+    candidate = np.array([[0, np.log(3)], [0, 0]], dtype=np.float32)
+    result = score([0, 1], candidate, rows)
+    assert result["different_fp32_words"] == 1
+    assert result["first_top1_difference"] == 0 and result["top1_agreement"] == .5
+    assert result["ppl"] == pytest.approx(4 / 3)
+    assert result["kl_mean"] == pytest.approx(np.log(4 / 3) / 4)
+    assert score([0, 1], rows, rows)["different_fp32_words"] == 0
+    with pytest.raises(ValueError):
+        score([0, 1], candidate, rows[:1])
+    candidate[0, 0] = np.nan
+    with pytest.raises(ValueError):
+        score([0, 1], candidate)
+
+
+def test_draft_q4_source_and_corruption():
+    from types import SimpleNamespace
+    from tools.artifact.codecs.row_split import encode_row_split
+    from tools.artifact.schema import TensorObject
+    from tools.flash_next.verify_artifact import DraftVerifier
+
+    name, fmt = "mtp/layers/0/moe/experts/0/gate", "q4_g64_fp16"
+    codes = torch.arange(-8, 8, dtype=torch.int8).repeat(32).reshape(1, 8, 64)
+    scales = torch.full((1, 8), .5, dtype=torch.float16)
+    raw = encode_row_split(codes, scales, fmt, (1, 512))
+    obj = TensorObject("bank", (1, 512), fmt, "row_split", 0, len(raw))
+    artifact = SimpleNamespace(by_id={"bank": obj}, object=lambda _: obj, read_object=lambda _: raw)
+    values = codes.flatten().float() / 2
+    parameter = SimpleNamespace(source=SimpleNamespace(values=lambda: values))
+    verifier = DraftVerifier(artifact)
+    verifier.check(name, {"object": "bank"}, parameter)
+    assert verifier.checked[name]["mse"] == 0
+    values[35] = 1
+    with pytest.raises(ValueError, match="first at 35"):
+        verifier.check(name, {"object": "bank"}, parameter)

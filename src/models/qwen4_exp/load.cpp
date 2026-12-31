@@ -79,9 +79,8 @@ public:
         return parameter(std::move(name), std::move(shape), {}, format, residency);
     }
 
-    // A norm weight read in FP32 by its Ops: BF16, or FP32 where the artifact stores it so (NVIDIA
-    // FP4-Local's trained hyper-connection and PLE norms).
-    WeightId norm(std::string name, Shape shape) {
+    // Norms and GDN controls can be stored as BF16 or FP32.
+    WeightId floating_vector(std::string name, Shape shape) {
         const auto& bindings = binder_.reader().directory().bindings;
         const auto found     = bindings.find(name);
         const bool fp32      = found != bindings.end() && !found->second.parts.empty() &&
@@ -175,7 +174,7 @@ HyperConnectionWeights bind_hc(Bindings& b, const TextConfig& c, const std::stri
                                bool combine) {
     const std::uint64_t width = c.residual_width(), rank = c.hc.rank;
     HyperConnectionWeights out;
-    out.norm = b.norm(prefix + "norm", {width});
+    out.norm = b.floating_vector(prefix + "norm", {width});
     out.down = b.parameter(prefix + "down", {rank, width}, prefix + "input");
     out.up   = b.parameter(prefix + "up", {width, rank}, prefix + "mix_activation");
     if (combine) {
@@ -216,8 +215,8 @@ GdnWeights bind_gdn(Bindings& b, const TextConfig& c, const std::string& prefix)
     out.a_projection = b.parameter(p + "a_projection", {nv, h}, input);
     out.b_projection = b.parameter(p + "b_projection", {nv, h}, input);
     // A GGUF import stores A = -exp(A_log) itself (gdn_a: direct); a_log then holds A.
-    out.a_log        = b.direct(p + (c.gdn.a_direct ? "a" : "a_log"), {nv}, QType::FP32);
-    out.dt_bias      = b.direct(p + "dt_bias", {nv}, QType::FP32);
+    out.a_log        = c.gdn.a_direct ? b.direct(p + "a", {nv}, QType::FP32) : b.floating_vector(p + "a_log", {nv});
+    out.dt_bias      = b.floating_vector(p + "dt_bias", {nv});
     out.convolution  = b.direct(p + "convolution", {c.gdn.conv_kernel, c.gdn.conv_channels()});
     out.norm         = b.direct(p + "norm", {c.gdn.value_head_dim});
     out.output       = b.parameter(p + "output", {h, vw}, p + "gated_output");
@@ -260,9 +259,9 @@ PleWeights bind_ple(Bindings& b, const TextConfig& c, const std::string& prefix)
     PleWeights out;
     out.key_projection   = b.parameter(p + "key_projection", {width, dim}, input);
     out.value_projection = b.parameter(p + "value_projection", {h, dim}, input);
-    out.key_norm         = b.norm(p + "key_norm", {width});
-    out.query_norm       = b.norm(p + "query_norm", {width});
-    out.conv_norm        = b.norm(p + "conv_norm", {width});
+    out.key_norm         = b.floating_vector(p + "key_norm", {width});
+    out.query_norm       = b.floating_vector(p + "query_norm", {width});
+    out.conv_norm        = b.floating_vector(p + "conv_norm", {width});
     out.convolution      = b.direct(p + "convolution", {c.ple.conv_kernel, width});
     // An FP8 table's per-tensor scale (BF16) or an NVFP4 table's multiplier (FP32); IQ4_NL and BF16 rows
     // carry their own.
@@ -1129,7 +1128,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         // the expert_scales call below, and planes.multipliers goes back to the device tail after.
         const float* device_tail = bank.planes.multipliers;
         std::vector<float> tail;
-        if (data->options.device_experts) {
+        if (data->options.device_experts && parent.geometry.scale_bytes != 0) {
             tail.resize(parent.geometry.scale_bytes / sizeof(float));
             if (cudaMemcpy(tail.data(), device_tail, parent.geometry.scale_bytes,
                            cudaMemcpyDeviceToHost) != cudaSuccess) {

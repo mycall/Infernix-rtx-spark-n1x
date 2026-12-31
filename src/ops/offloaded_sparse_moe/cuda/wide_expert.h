@@ -177,7 +177,11 @@ inline constexpr int kRingCounterSlots = 3; // one per concurrent pass phase (Al
 // Whether a call of this bank's arithmetic exists at `shape`: every bank at Flash-Next's geometry;
 // another registered geometry for NVFP4 W4A16 banks on the exact, A4 residual, lossless and 8-bit wide routes.
 [[nodiscard]] inline bool shape_supported(const ExpertShape& shape, ExpertActivation activation, WideA16 wide_a16,
-                                          bool ggml) {
+                                          bool ggml, bool fp8 = false) {
+    if (fp8) {
+        return fp8_shape(shape) && activation == ExpertActivation::kA16 &&
+               (wide_a16 == WideA16::kExact || wide_a16 == WideA16::kLossless);
+    }
     if (shape == kFlashNextShape) { return true; }
     if (shape == kQwen4_35BShape && activation == ExpertActivation::kA4 && !ggml) { return true; }
     return registered_shape(shape) && activation == ExpertActivation::kA16 && !ggml &&

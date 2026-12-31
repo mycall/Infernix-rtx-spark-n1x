@@ -1,7 +1,8 @@
 #requires -Version 7.2
 [CmdletBinding()]
 param(
-    [ValidateSet('infernix-hc4','infernix-fastq','qwen38fn-best','ds4-native')][string]$Profile = 'infernix-hc4',
+    [ValidateSet('infernix-hc4','infernix-fastq','qwen38fn-best','ds4-native','qwen4-native')][string]$Profile = 'infernix-hc4',
+    [ValidateSet('infernix-fastq','qwen4-35b-fp8','qwen4-35b-fp8-P12','qwen4-35b-fp8-BF16')][string]$ModelId,
     [string]$Root,
     [string]$OutDir = (Join-Path $env:LOCALAPPDATA ("infernix-bench/speed-" + $Profile + "-" + (Get-Date -Format yyyyMMdd-HHmmss))),
     [string]$N1xAi = (Join-Path $PSScriptRoot '../../../n1x-ai'),
@@ -26,7 +27,12 @@ if ($CachePairs -and ($ShortOnly -or $Profile -eq 'ds4-native')) {
 }
 if ($ExactDraftExperts -and !$fastq) { throw '-ExactDraftExperts requires the infernix-fastq profile.' }
 $infer = $fastq -or $Profile -eq 'infernix-hc4'
-$model = if ($infer) { $Profile } else { 'qwen/qwen38fn-best' }
+$nativeQwen = $Profile -eq 'qwen4-native'
+if ($nativeQwen -and (!$ModelId -or !$Root -or !([uri]$Root).IsLoopback -or $ContainerName -or $CachePairs)) {
+    throw 'qwen4-native needs an explicit loopback -Root and -ModelId with no container options.'
+}
+if ($ModelId -and !$nativeQwen) { throw '-ModelId requires qwen4-native.' }
+$model = if ($nativeQwen) { $ModelId } elseif ($infer) { $Profile } else { 'qwen/qwen38fn-best' }
 if (!$Root) { $Root = if ($Profile -eq 'ds4-native') { 'http://127.0.0.1:8081' } elseif ($infer) { 'http://127.0.0.1:8001' } else { 'http://127.0.0.1:8000' } }
 $Root = $Root.TrimEnd('/')
 if ($CachePairs -and !([uri]$Root).IsLoopback) {
@@ -64,9 +70,9 @@ if (!$ShortOnly) {
     if ($LASTEXITCODE) { throw "The benchmark client requires n1x-ai commit $revision." }
     $client = Join-Path $out 'client'
     Expand-Archive -LiteralPath "$out/client.zip" -DestinationPath $client
-    if ($infer -or $Profile -eq 'ds4-native') {
-        $clientPatch = if ($infer) { "$out/LongTools.patch" } else { "$PSScriptRoot/ds4-native-long-tools.patch" }
-        if ($fastq) {
+    if ($infer -or $nativeQwen -or $Profile -eq 'ds4-native') {
+        $clientPatch = if ($infer -or $nativeQwen) { "$out/LongTools.patch" } else { "$PSScriptRoot/ds4-native-long-tools.patch" }
+        if ($fastq -or $nativeQwen) {
             (Get-Content -Raw $clientPatch).Replace('infernix-hc4', $model) | Set-Content $clientPatch
         }
         # Give git apply its own root even when the output lives inside another repository.
@@ -149,7 +155,15 @@ function Measure-SpeedMatrix {
         $container | Select-Object Image,@{n='command';e={$_.Config.Cmd}},@{n='cuda_image_version';e={Get-CudaImageVersion $_.Config}},
             @{n='draft_expert_prune';e={$_.Config.Env -match '^INFERNIX_DRAFT_EXPERT_PRUNE='}}
     }
-    $nativeProcess = if ($Profile -eq 'ds4-native' -and ([uri]$Root).IsLoopback) {
+    $nativeProcess = if ($nativeQwen) {
+        $port = ([uri]$Root).Port
+        $server = @(Get-CimInstance Win32_Process -Filter "Name = 'infernix-serve.exe'" | Where-Object {
+            $_.CommandLine -match "(?:^|\s)--port\s+$port(?:\s|$)" -and
+            $_.CommandLine -match "(?:^|\s)--model-id\s+$model(?:\s|$)"
+        })
+        if ($server.Count -ne 1) { throw "Cannot identify the native $model server on port $port." }
+        $server | Select-Object ProcessId,Name,ExecutablePath,CommandLine
+    } elseif ($Profile -eq 'ds4-native' -and ([uri]$Root).IsLoopback) {
         $port = ([uri]$Root).Port
         $server = @(Get-CimInstance Win32_Process -Filter "Name = 'ds4-server.exe'" | Where-Object {
             $_.CommandLine -match "(?:^|\s)--port\s+$port(?:\s|$)" -and
@@ -225,7 +239,7 @@ function Measure-SpeedMatrix {
                     $row.cache_phase = if ($i % 2) { 'replay' } else { 'fresh' }
                     $row.workload += '-' + $row.cache_phase
                 }
-                if ($infer) { $row.engine_counters = Get-InfernixGroupCounters $dir "r$i-c$c" }
+                if ($infer -or $nativeQwen) { $row.engine_counters = Get-InfernixGroupCounters $dir "r$i-c$c" }
                 if ($g) {
                     if ($partial) { $row.error = "Incomplete telemetry; task scores recovered from partial group." }
                     $row.correct = $g.correct_tasks
@@ -291,6 +305,12 @@ try {
         return
     }
     if ($models.data.id -cnotcontains $model) { throw "Expected $model at $Root. Found: $($models.data.id -join ', ')." }
+    if ($nativeQwen) {
+        $expectedType = if ($model -eq 'infernix-fastq') { 'nvfp4_mul' } else { 'fp8_e4m3fn_b128' }
+        if ($models.data.Count -ne 1 -or $models.data[0].meta.ftype -cne $expectedType) {
+            throw "Expected one $expectedType target at $Root."
+        }
+    }
     if ($KvCapacity -or $ExactDraftExperts) { throw 'Launch overrides require a disposable Infernix server. Stop the existing endpoint first.' }
     Invoke-SpeedMatrix
 } finally {

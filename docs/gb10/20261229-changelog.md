@@ -77,3 +77,42 @@ Profiling `Qwen4-35B-A3B-NVFP4-FastQ-RHT16` with the new **DSpine2** drafter (an
   - **DFlash2**: `31.23` (Base) -> `30.65` (W4) -> **`30.48 ms/rd`** (W5).
 - **262K NIAH Gate on DSpine2 (`presets/qwen4-35b-a3b-fast.sh --spec dspine --draft-model ...`, `niah_gate.py --max-context 262144 --needles 2048 --runs 1 --seed 1234 --reasoning-effort medium`)**:
   - **PASS (`2048/2048`, `100.0%`, `dup=0`, `wrong=0`, `finish=stop`)**; cold 171K calibration prefill **`17.3s` (`9.91k tok/s`)**; Run 1 hybrid-snapshot TTFT `126 ms`, `65,277` output tokens (`38,703` reasoning + `26,574` answer) in **`3m 1.5s`** at **`360.3 tok/s`** overall (`91.0%` mixed speculation acceptance: `99.6%` n-gram, `78.1%` non-ngram DSpine2).
+
+## 2026-12-29 · N1X Qwen4 FP8 import and BF16 P12
+
+### Scope and ancestry
+
+Local edits on `n1x-native`. The committed range from `origin/main` (`cdb0b6a2be4c2d8b653a0e0d56c3074d4749a91c`) through HEAD (`6073846f455e8d1a1d1b3817134945488e4d8bb6`) has 204 files changed, 9,481 insertions and 874 deletions. That range predates this uncommitted port. The integrated `cuda-kernel-toolkit/` is excluded from file enumeration.
+
+| Reference | Revision and disposition |
+|---|---|
+| [Eugene GB10](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10) main | `ea9ad3e01c79bfb073565e9b7cc50bd9427d99f5` compared separately. No GB10 refresh or DSpine2 merge. |
+| [Wallawalla47/Infernix](https://github.com/Wallawalla47/Infernix) main | `7fcd14346e0ad8fef2d98e5bc97f866d0541f51d` fetched under `refs/n1x/fp8/source`. Windows tag `windows-2026.12.29.1` resolves to `75909ff1c2955b51d1c8e7fbe77b557500d9f8a2`. No binaries imported. |
+| Ian Ranson | Adapted [f07ff163c](https://github.com/Wallawalla47/Infernix/commit/f07ff163c9c5b224e0186df1380839dd33db06b9) for the fork's Qwen4Exp converter, exact expert routes and fixtures. The Python P12 tooling includes the [ca5ed8b75](https://github.com/Wallawalla47/Infernix/commit/ca5ed8b758fa542d9caef2593a7f7cb1244888ec) review fixes. |
+| Sergei Shuykov | Adapted [fed37c0e6](https://github.com/Wallawalla47/Infernix/commit/fed37c0e66a459f29639ee47e6c8a0f063f3bd45), [3769b162b](https://github.com/Wallawalla47/Infernix/commit/3769b162b5a8c0f612f44d2d3bb7e63d16a33480) and [4df89c4cd](https://github.com/Wallawalla47/Infernix/commit/4df89c4cd02e9232708ea90c2cc6a41a2e4fdc37) for tag 6, P12 decoding and row tests. |
+
+The adapted upstream Qwen4 math stays in the fork's `qwen4_exp` family. Existing CLI, HTTP.sys and ARM64 support stay in place. Reviewed `82581da7652c79c9f2b45d9c9b81184199821122` and `182c7f732824832e68c6df106009d3cebd4dfdb5`. Pair-prompt and specialized decode performance on other GPUs cannot qualify N1X. Deferred both. The exact FP64 angle reduction in `728f9efe7cf0fdafe98178aff23923da2946eab9` affects unscaled text and QSA RoPE. It changes numerics beyond this import. Keep the long-position test gate open, especially beyond 218K.
+
+### Hardware and conflict policy
+
+The GB10 baseline has 48 SMs, 128 GiB unified LPDDR5X and 20 heterogeneous Grace ARMv9.2 cores. Preserve its device-resident MoE, zero-staging preference and ARM host dispatch when reconciling CPU offload changes. WDDM shares physical memory with CUDA on N1X. Check available physical memory separately from the reported dedicated segment. Preserve SM121a sliced-K schedules, launch bounds and wave sizing over 170-SM tuning. Keep the 1:1 FP32 Tensor Core accumulation policy and the fork's `__vsub4` emulation and FMA contraction handling. Accept upstream shape/config corrections with explicit validation, while keeping the native launch and resource contract. Bandwidth-bound decode makes speculative amortization workload dependent. Retain separate plain and speculative runs.
+
+### Local changes
+
+| Area | Action and mechanism |
+|---|---|
+| Public Ops and core runtime | M `include/infernix/ops/{offloaded_sparse_moe,ple}.h`, `src/runtime/engine/qwen4_exp_instance.cpp`, `src/serve/serve_options.cpp`. Carry geometry, identify P12 in diagnostics and report the actual first-layer expert format in the API. |
+| Expert execution | M `src/ops/offloaded_sparse_moe/cpu/` expert team, FP8, ggml, miss service and W4A4 adapters. M CUDA FP8, ggml, wide and lossless experts and MoE dispatch. Preserve ARM64 implementations, pinned/staged paths and the fork's dependent-launch synchronization. Support 2048/512 in addition to 2560/640. |
+| PLE and model | M `src/ops/ple/ple.cu` and Qwen4Exp config, loader, parameter preparation, forward and n-gram volume. Decode BF16 P12 escapes. Reject conflicting scale metadata and a reused primary ID. Skip empty device scale tails. Prepare immutable FP32 GDN control operands from exact BF16 words once for the existing Ops. This adds small device storage and host transfers during initialization. |
+| Conversion | M `official_recipes.py`, `sources/modelopt.py`, `verify_artifact.py`. A `ngram_p12.py`, `qwen4_35b.py`, source pins, `qwen4_logits.py`, acquisition and build wrappers. Check F32 tile scales are exactly BF16. Require explicit source and volume pairing for the experimental launcher. |
+| Launch and tests | M `tools/run_qwen4_35b.ps1`, `bench/n1x/Test-Speed.ps1`, pytest configuration and affected expert, volume, PLE and conversion tests. A opt-in FP8 launcher, smoke harness, probes, results, launcher and P12 tests. M README. A [native guide](../qwen4-fp8-n1x.md). |
+
+### Verification boundary
+
+Release MSVC ARM64, CUDA 13.5.79, SM121a, Windows driver 621.47. The 45 Python/launcher cases and seven native fixture tests passed. The top-8 test initially failed to select any CPU job at 40 columns. A singleton miss now exercises that route while preserving the arithmetic oracle. The direct native real-model probe ran on FastQ and official FP8. The unconfigured CTest registration skipped. Header-only planning covered all 33 target files and 64,361 indexed tensors, using synthetic payload values during method preparation. The separate DFlash2 artifact passed 91 binding checks, including 46 compressed tensors. The FP8 verifier checked 10,240 experts and all table rows. Native FP8 loaded with the BF16 controls. P12 parity and deployment qualification remain separate gates. See [the measurements and limitations](../../bench/n1x/20261229-qwen4-fp8.json).
+
+### Adaptive exit and coding checks
+
+M `tools/convert/qwen4_exp_loop.py` and its release test for the pinned Rapid-MLX vLLM export. M `src/models/qwen4_exp/` load, config, measurement, loop visits, forward and layer-major prefill. The two trained gate slots, cache state and first-exit storage belong to the loaded companion. Keep the pass-specific recurrent histories intact. M `include/infernix/ops/loop.h`, `src/ops/loop/loop.cu` and `tests/ops/test_loop_stack.cpp` for per-token BF16 exit selection after all three passes. M the engine startup diagnostic. A the paired synthetic scorer, retry collector, offline judge and frozen manifests in `bench/n1x/`. The [native guide](../qwen4-fp8-n1x.md) records attribution and limitations.
+
+Both real overlays matched their source tensors. Each release ran four Python checks and skipped the inapplicable LoRA update case. The native loop-stack CTest passed on RTX Spark N1X, including exact exit columns against the FP64 selector at 65 tokens. This checks the native selector and existing stack mathematics independently of task accuracy. It does not establish bitwise agreement with a full vLLM run.

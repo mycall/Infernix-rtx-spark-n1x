@@ -16,6 +16,7 @@ from tools.convert.official_recipes import (
     qwen3_8_flash_next_nvfp4_dense8,
     qwen3_8_flash_next_nvfp4_orcarouter,
     qwen4_35b_a3b_dense8,
+    qwen4_35b_a3b_fp8,
     qwen4_35b_a3b_mxfp6_e2m3,
     qwen4_35b_a3b_mxfp6_e3m2,
 )
@@ -132,6 +133,42 @@ def _fp8_model() -> Model:
     bank = Fp8ExpertBankSource((2, 128, 128), BANK, None, "experts.")
     model.add(Parameter(BANK, (2, 128, 128), bank, inputs=("input",)))
     return model
+
+
+def test_qwen4_fp8_target_and_mtp() -> None:
+    model = _model()
+    model.config.update(hidden_size=2048, num_hidden_layers=40, num_experts=256,
+                        num_experts_per_tok=8, moe_intermediate_size=512,
+                        ngram_table=dict(format="fp8_e4m3fn", rows=160003584, row_bytes=128))
+    with pytest.raises(ValueError, match="block-FP8"):
+        qwen4_35b_a3b_fp8(model, Recipe(model), {})
+    del model.parameters[BANK]
+    for layer in range(40):
+        name = f"text/layers/{layer}/moe/experts"
+        bank = Fp8ExpertBankSource((256, 2048, 512), name, None, "experts.")
+        model.add(Parameter(name, bank.shape, bank, inputs=("input",)))
+    controls = ["text/layers/0/gdn/a_log", "text/layers/0/gdn/dt_bias"]
+    for name in controls:
+        model.add(Parameter(name, (32,), array_source(torch.ones(32, dtype=torch.bfloat16), name), direct_format="fp32"))
+    recipe = Recipe(model)
+    qwen4_35b_a3b_fp8(model, recipe, {})
+    for name in controls:
+        assert _only(recipe.selections, name).format == "bf16"
+    for layer in range(40):
+        bank = _only(recipe.selections, f"text/layers/{layer}/moe/experts")
+        assert (bank.format, bank.layout, bank.method) == ("fp8_e4m3fn_b128", "fp8_expert_b128_v1", import_fp8_expert_bank)
+    for name in (*DENSE8, *KEPT, *DRAFTER_KEPT):
+        assert _only(recipe.selections, name).method == cast_direct
+    for name in DRAFTER_EXPERTS:
+        assert _only(recipe.selections, name).format == Q4
+    for name in DRAFTER_Q8:
+        assert _only(recipe.selections, name).format == Q8
+    model.config["ngram_table"]["format"] = "bf16"
+    with pytest.raises(ValueError, match="original FP8"):
+        qwen4_35b_a3b_fp8(model, Recipe(model), {})
+    model.config["num_experts_per_tok"] = 4
+    with pytest.raises(ValueError, match="geometry"):
+        qwen4_35b_a3b_fp8(model, Recipe(model), {})
 
 
 def test_fp8_recipe_imports_the_block_fp8_banks_verbatim() -> None:
@@ -333,13 +370,36 @@ def test_fp8_bank_import_writes_each_expert_verbatim(tmp_path) -> None:
             assert np.array_equal(codes, got_codes) and np.array_equal(words, got_words)
         assert record[g.record_bytes :] == bytes(g.record_stride - g.record_bytes)
 
+    # Qwen4-35B-A3B-FP8 stores its tile scales as F32 widened from BF16: the same records. An F32 scale that is not
+    # exactly a BF16 value is refused.
     tensors["experts.1.down_proj.weight_scale_inv"] = tensors["experts.1.down_proj.weight_scale_inv"].float()
     save_file(tensors, str(tmp_path / "f32.safetensors"))
     with SafetensorsSource(tmp_path / "f32.safetensors") as store:
         bank = Fp8ExpertBankSource((experts, hidden, inter), BANK, store, "experts.")
-        out = Output(g.payload_bytes)
-        with pytest.raises(ValueError, match="BF16"):
-            import_fp8_expert_bank(PrepareRequest(spec, (MethodInput("experts", bank, ()),), {}, {})).produce(out)
+        widened = Output(g.payload_bytes)
+        import_fp8_expert_bank(PrepareRequest(spec, (MethodInput("experts", bank, ()),), {}, {})).produce(widened)
+        from types import SimpleNamespace
+        from tools.flash_next.verify_artifact import verify_fp8_bank
+
+        obj = SimpleNamespace(format=spec.format, layout=spec.layout, shape=spec.shape, offset=0)
+        artifact = SimpleNamespace(object=lambda _: obj,
+                                   read_range=lambda start, size: bytes(widened.data[start:start + size]))
+        assert verify_fp8_bank(artifact, {"object": "weight/0"}, bank) == 0
+        widened.data[g.record_stride + 42] ^= 1
+        difference = []
+        assert verify_fp8_bank(artifact, {"object": "weight/0"}, bank, difference) == 1
+        assert difference == [{"tensor": "experts.1.gate_proj.weight", "index": [0, 42]}]
+        widened.data[g.record_stride + 42] ^= 1
+    assert widened.data == out.data
+    scale = tensors["experts.1.down_proj.weight_scale_inv"].clone()
+    scale.view(torch.int32)[0, 0] += 1  # one F32 ulp off its BF16 value
+    tensors["experts.1.down_proj.weight_scale_inv"] = scale
+    save_file(tensors, str(tmp_path / "f32_inexact.safetensors"))
+    with SafetensorsSource(tmp_path / "f32_inexact.safetensors") as store:
+        bank = Fp8ExpertBankSource((experts, hidden, inter), BANK, store, "experts.")
+        with pytest.raises(ValueError, match="not exactly a BF16 value"):
+            import_fp8_expert_bank(PrepareRequest(spec, (MethodInput("experts", bank, ()),), {}, {})).produce(
+                Output(g.payload_bytes))
 
 
 # ---------------------------------------------------------------- DFlash2 companion (--draft-model)

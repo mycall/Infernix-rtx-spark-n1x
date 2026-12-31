@@ -1,0 +1,296 @@
+{
+  "version": 1,
+  "seeds": [
+    11,
+    29,
+    47
+  ],
+  "request": {
+    "reasoning_effort": "high",
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "top_k": 20,
+    "max_tokens": 768
+  },
+  "context": 32768,
+  "pilot": [
+    "cs1",
+    "ps1",
+    "rs1",
+    "tool1",
+    "tool2",
+    "retrieve1",
+    "retrieve2",
+    "reason1",
+    "reason2",
+    "language1"
+  ],
+  "code": {
+    "cs": [
+      [
+        "int x=3; Console.Write(x++ + ++x);",
+        "8"
+      ],
+      [
+        "var a=new[]{1,2,3}; var q=a.Select(x=>x*2); a[0]=4; Console.Write(q.Sum());",
+        "18"
+      ],
+      [
+        "int? x=null; Console.Write(x+5 ?? 9);",
+        "9"
+      ],
+      [
+        "Console.Write(string.Join(\",\", Enumerable.Range(1,6).GroupBy(x=>x%3).Select(g=>g.Sum())));",
+        "5,7,9"
+      ],
+      [
+        "int n=-11; Console.Write($\"{n/3},{n%3}\");",
+        "-3,-2"
+      ],
+      [
+        "var a=new List<Func<int>>(); for(int i=0;i<3;i++) a.Add(()=>i); Console.Write(a.Sum(f=>f()));",
+        "9"
+      ],
+      [
+        "var a=new[]{1,2,3,4}; Array.Copy(a,0,a,1,3); Console.Write(string.Concat(a));",
+        "1123"
+      ]
+    ],
+    "ps": [
+      [
+        "$a = 1,2,3; ($a * 2)[-2]",
+        "2"
+      ],
+      [
+        "$x = 2; & { $x += 5 }; $x",
+        "2"
+      ],
+      [
+        "(1..8 | Where-Object { $_ % 3 }) -join ','",
+        "1,2,4,5,7,8"
+      ],
+      [
+        "('a','A','b' -ceq 'a').Count",
+        "1"
+      ],
+      [
+        "[int]2.5 + [int]3.5",
+        "6"
+      ],
+      [
+        "$x = 0; foreach ($n in 1..6) { if ($n -eq 3) { continue }; $x += $n }; $x",
+        "18"
+      ]
+    ],
+    "rs": [
+      [
+        "let a = [2,4,7,9]; print!(\"{}\", a.iter().skip(1).step_by(2).sum::<i32>());",
+        "13"
+      ],
+      [
+        "let a = -11_i32; print!(\"{},{}\", a.div_euclid(3), a.rem_euclid(3));",
+        "-4,1"
+      ],
+      [
+        "let mut x=1; let mut f=move || { x+=2; x }; print!(\"{},{}\", f(), x);",
+        "3,1"
+      ],
+      [
+        "let mut a=vec![2,3,5,7]; let b=a.swap_remove(1); print!(\"{}:{}\", b, a[1]);",
+        "3:7"
+      ],
+      [
+        "let mut a=(1..=6).filter(|x| x%2==1); print!(\"{}\", a.nth(1).unwrap()+a.next().unwrap());",
+        "8"
+      ],
+      [
+        "let s=\"aéλ\"; print!(\"{},{}\",s.len(),s.chars().count());",
+        "5,3"
+      ],
+      [
+        "let a:Option<i32>=Some(4); print!(\"{}\",a.filter(|x| x%3==0).map(|x|x+1).unwrap_or(7));",
+        "7"
+      ]
+    ]
+  },
+  "reason": [
+    [
+      "A clock gains 3 minutes per real hour. It starts at 08:00. What time does it show after 5 real hours? Use HH:MM.",
+      "13:15"
+    ],
+    [
+      "A bag contains 4 red and 3 green balls. Draw 2 without replacement. Return the probability of different colors as a reduced fraction.",
+      "4/7"
+    ],
+    [
+      "Smallest positive integer with remainder 2 modulo 5 and remainder 3 modulo 7?",
+      "17"
+    ],
+    [
+      "The last two digits of 7 to the power 2026?",
+      "49"
+    ],
+    [
+      "How many distinct anagrams of LEVEL are there?",
+      "30"
+    ],
+    [
+      "A and B together finish a job in 6 days. A alone takes 10 days. How many days does B alone take?",
+      "15"
+    ],
+    [
+      "In a queue of 28 people, J is eighth from the front. K stands five places behind J. What is K's position from the back?",
+      "16"
+    ],
+    [
+      "How many paths from (0,0) to (4,3) using unit right and up steps avoid (2,1)?",
+      "17"
+    ],
+    [
+      "A shop applies a 25% discount and then adds 20% tax to the discounted price. The final price is 99. Give the original price.",
+      "110"
+    ],
+    [
+      "Using digits 1,2,3,4,5 without repetition, how many three-digit numbers are even and larger than 300?",
+      "15"
+    ]
+  ],
+  "language": [
+    [
+      "写出比二百零三小十七的数，只用阿拉伯数字。",
+      "186"
+    ],
+    [
+      "Si hoy es viernes, ¿qué día será dentro de diecisiete días? Responde en minúsculas.",
+      "lunes"
+    ],
+    [
+      "Donne le pluriel de « cheval » en minuscules.",
+      "chevaux"
+    ],
+    [
+      "七月の次の月を漢字二文字で答えてください。",
+      "八月"
+    ],
+    [
+      "Wie viele Minuten haben zwei Stunden und eine Viertelstunde? Nur Ziffern.",
+      "135"
+    ],
+    [
+      "اكتب مجموع سبعة عشر وثلاثة وعشرين بالأرقام الإنجليزية فقط.",
+      "40"
+    ]
+  ],
+  "tool": [
+    [
+      "AX-205",
+      "east",
+      38
+    ],
+    [
+      "BD-169",
+      "west",
+      7
+    ],
+    [
+      "GX-052",
+      "east",
+      0
+    ],
+    [
+      "CD-044",
+      "north",
+      294
+    ],
+    [
+      "KH-751",
+      "south",
+      19
+    ],
+    [
+      "VB-291",
+      "north",
+      906
+    ],
+    [
+      "QS-770",
+      "west",
+      104
+    ],
+    [
+      "AX-250",
+      "south",
+      112
+    ],
+    [
+      "PY-971",
+      "north",
+      21
+    ],
+    [
+      "AT-007",
+      "east",
+      15
+    ],
+    [
+      "YP-777",
+      "south",
+      37
+    ],
+    [
+      "JB-910",
+      "west",
+      5
+    ]
+  ],
+  "retrieval": [
+    [
+      140,
+      7
+    ],
+    [
+      140,
+      129
+    ],
+    [
+      140,
+      70
+    ],
+    [
+      420,
+      2
+    ],
+    [
+      420,
+      208
+    ],
+    [
+      420,
+      410
+    ],
+    [
+      840,
+      5
+    ],
+    [
+      840,
+      422
+    ],
+    [
+      840,
+      828
+    ],
+    [
+      1200,
+      8
+    ],
+    [
+      1200,
+      602
+    ],
+    [
+      1200,
+      1197
+    ]
+  ]
+}

@@ -101,9 +101,9 @@ struct QsaConfig {
 // per-tensor scale, a GGUF's IQ4_NL rows (design §12.5), the unquantized table's BF16 rows (an exact
 // conversion bound to a BF16 volume), or NVIDIA FP4-Local's NVFP4 rows (E2M1 codes, then one E4M3FN
 // scale per 16 elements, with one FP32 multiplier for the table; design §12.5). Any volume of the
-// model's table, in any of the four formats, may replace the artifact's at run time
+// model's table, including lossless BF16 P12 rows with inline escapes, may replace it at run time
 // (resolve_ngram_volume).
-enum class NgramRowFormat : std::uint8_t { Fp8E4m3, Iq4Nl, Bf16, Nvfp4, Nvfp4E2m1 = Nvfp4 };
+enum class NgramRowFormat : std::uint8_t { Fp8E4m3, Iq4Nl, Bf16, Nvfp4, Bf16P12, Nvfp4E2m1 = Nvfp4 };
 struct NgramTableConfig {
     NgramRowFormat format = NgramRowFormat::Fp8E4m3;
     // An FP8 volume that is not the artifact's own: its per-tensor scale (BF16 bits), from its header
